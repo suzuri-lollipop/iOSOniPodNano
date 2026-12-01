@@ -37,14 +37,23 @@ NODE = 4096
 MAXKEY = 0x204
 MAC_EPOCH_ADJ = 2082758400  # unix -> mac seconds
 
-F_ALLOC = 112
+F_ALLOC = 112  # noqa: F401  (volume-header fork offsets)
 F_EXTENTS = 192
 F_CATALOG = 272
 F_FILEWRAP = 352
 F_BAD = 432
 FORKDATA = 80
 
-T_FOLDER, T_FILE, T_FILETHREAD, T_FOLDERTHREAD, T_LINK = 1, 2, 4, 8, 0xA0
+# xnu bsd/hfs/hfs_format.h: kHFSPlusFolderRecord=1 kHFSPlusFileRecord=2
+# kHFSPlusFolderThreadRecord=3 kHFSPlusFileThreadRecord=4 (iOS4-era values;
+# modern 0x0101/0x0200 values would make this kernel reject every record).
+T_FOLDER, T_FILE, T_FILETHREAD, T_FOLDERTHREAD, T_LINK = 1, 2, 4, 3, 0xA0
+
+# Root records exactly as Apple's iOS 4 rootfs (cat_idlookup in
+# hfs_catalog.c:484 requires a thread at key (2,"") whose data carries
+# (parentID=1, volumeName); the root folder record then lives at key
+# (1, volumeName) — verified byte-for-byte against Apple's Jasper8C148.N72OS.
+VOLNAME = "Jasper8C148.N72OS"
 
 
 def macdate(unix_ts: int) -> int:
@@ -59,38 +68,60 @@ class _Node:
 
 
 def _pack_node(node: _Node, node_size: int = NODE, header_rec: bytes = b"") -> bytes:
-    """Serialize a B*tree node: descriptor (+header rec) + records from end.
+    """Serialize a B*tree node byte-exact to Apple's format.
 
-    Record data grows downward from (nodeSize - 2*numRecords) so the record
-    offset array at the node end never overlaps record bytes.
+    xnu hfs_endian.c:178 iterates numRecords+1 table entries (srcOffs must be
+    strictly decreasing): record r's offset lives at nodeSize-2*(r+1) and an
+    extra freeSpace entry at nodeSize-2*(numRecords+1). Records pack UPWARD
+    in key order from just past the descriptor (+header record); rec0 (the
+    header record on header nodes) sits at node 14, exactly as in Apple's
+    reference images.
     """
-    header_size = 16 + len(header_rec)
+    n = len(node.records)
+    data_start = 14 + len(header_rec)
+    table_top = node_size - 2 * (n + 1)
     buf = bytearray(node_size)
     buf[8] = node.kind
     buf[9] = node.depth
-    struct.pack_into(">H", buf, 10, len(node.records))
-    struct.pack_into(">H", buf, 12, 0)  # nodeFlags
-    struct.pack_into(">H", buf, 14, 0)  # keysOffset (unused)
+    struct.pack_into(">H", buf, 10, n)
     if header_rec:
-        buf[16:16 + len(header_rec)] = header_rec
-    off = node_size - 2 * len(node.records)
-    offs = []
-    for key, data in node.records:
-        off -= len(key) + len(data)
-        if off < header_size:
+        # xnu BTNodeDescriptor: fLink@0 bLink@4 kind@8 height@9 numRec@10
+        # reserved@12; BTHeaderRec starts at node+14 (treeDepth@14, rootNode@16,
+        # leafRecords@20, firstLeaf@24, lastLeaf@28, nodeSize@32, maxKey@34,
+        # totalNodes@36, freeNodes@40).
+        buf[14:14 + len(header_rec)] = header_rec
+    off = data_start
+    for r, (key, data) in enumerate(node.records):
+        end = off + len(key) + len(data)
+        if end > table_top:
             raise ValueError("B*tree node overflow")
         buf[off:off + len(key)] = key
-        buf[off + len(key):off + len(key) + len(data)] = data
-        offs.append(off)
-    for i, o in enumerate(offs):
-        struct.pack_into(">H", buf, node_size - 2 * (i + 1), o)
+        buf[off + len(key):end] = data
+        struct.pack_into(">H", buf, node_size - 2 * (r + 1), off)
+        off = end
+    # freeSpace entry = bottom of the free gap = end of the last record
+    # (the highest-address record); for an empty node that is table_top.
+    struct.pack_into(">H", buf, table_top, off)
     return bytes(buf)
 
 
-def _first_key(packed_node: bytes) -> bytes:
+def _first_key(packed_node: bytes, index: bool = False) -> bytes:
+    """First (smallest) key of a node, WITHOUT the u16 keyLength prefix.
+
+    HFS+ index-record keys omit the keyLength field; leaf records carry it.
+    Record 0 sits at the highest address (offs[0] @ nodeSize-2); its end is
+    offs[1] (@ nodeSize-4) or the offset-table top for single-record nodes.
+    """
     off = struct.unpack_from(">H", packed_node, NODE - 2)[0]
+    if index:
+        # Index records carry the u16 keyLength prefix in this xnu
+        # (hfs_endian.c:512-532 reads it for index nodes too). Record 1's
+        # offset (@NODE-4) bounds record 0; for single-record nodes that same
+        # slot holds the freeSpace entry = same bound.
+        end = struct.unpack_from(">H", packed_node, NODE - 4)[0]
+        return packed_node[off + 2:end - 4]
     klen = struct.unpack_from(">H", packed_node, off)[0]
-    return packed_node[off:off + 2 + klen]
+    return packed_node[off + 2:off + 2 + klen]
 
 
 class HFSPlusWriter:
@@ -113,7 +144,7 @@ class HFSPlusWriter:
                               "mode": 0o40755, "mtime": 0, "valence": 0},
         }
         self.threads: list[tuple[int, str, int]] = [
-            (3, "fileWrapper", 0), (4, "folderWrapper", 0),
+            (3, "fileWrapper", 2), (4, "folderWrapper", 2),
         ]
         self._cursor = 8  # bitmap starts at block 1; data from block 8
         self._alloc_bitmap_blocks = 0
@@ -138,22 +169,36 @@ class HFSPlusWriter:
     def _folder_data(self, e):
         d = bytearray(160)
         dt = macdate(e.get("mtime", 0))
-        struct.pack_into(">HHIIIIIIIII", d, 0, T_FOLDER, 0, e["valence"], e["cnid"],
+        struct.pack_into(">HHIIIIIIIII", d, 0, T_FOLDER, 0x10, e["valence"], e["cnid"],
                          dt, dt, dt, dt, 0, e["uid"], e["gid"])
-        struct.pack_into(">II", d, 40, e["mode"], 0)
+        struct.pack_into(">HH", d, 40, e["mode"] & 0o7777, 0)
         return bytes(d)
 
+    @staticmethod
+    def _bsd_perms(mode, special=0):
+        """Split POSIX mode into HFSPlusBSDInfo permissions(u16)+specialFold(u16):
+        chr/blk devices live in specialFold (kHFSCharDevFlag=0x20, block=0x40)."""
+        kind = mode & 0o170000
+        if kind == 0o20000:
+            special |= 0x20
+        elif kind == 0o60000:
+            special |= 0x40
+        elif kind == 0o120000:
+            return mode & 0xFFFF, special  # inline symlink: keep S_IFLNK
+        return mode & 0o7777, special
+
     def _file_data(self, e):
-        d = bytearray(192)
+        d = bytearray(248)  # HFSPlusCatalogFile is 248 bytes on disk
         dt = macdate(e.get("mtime", 0))
         size = len(e["data"]) if e["data"] is not None else e.get("size", 0)
         struct.pack_into(">HHIIIIIIIII", d, 0, T_FILE, 0x10, 0, e["cnid"],
                          dt, dt, dt, dt, 0, e["uid"], e["gid"])
-        struct.pack_into(">II", d, 40, e["mode"], e.get("special", 0))
+        perm, special = self._bsd_perms(e["mode"], e.get("special", 0))
+        struct.pack_into(">HH", d, 40, perm, special)
         struct.pack_into(">Q", d, 88, size)
         for i, (s, c) in enumerate(e.get("extents", [])[:8]):
             struct.pack_into(">II", d, 104 + 8 * i, s, c)
-        struct.pack_into(">II", d, 184, size, 0)  # dataPhysicalSize hint
+        struct.pack_into(">I", d, 96, (size + self.block - 1) // self.block)
         return bytes(d)
 
     def _thread_data(self, parent, name):
@@ -252,7 +297,10 @@ class HFSPlusWriter:
         records = []
         for path, e in self.entries.items():
             parent, name = (path.rsplit("/", 1) if "/" in path else ("", path))
-            parent_id = self.entries[parent]["cnid"] if path else 0
+            if path == "":  # root folder record: key (1, VOLNAME), Apple-exact
+                parent_id, name = 1, VOLNAME
+            else:
+                parent_id = self.entries[parent]["cnid"]
             if e["type"] == T_FOLDER:
                 rec = (self._key(parent_id, name), self._folder_data(e))
             elif e["type"] == T_FILE:
@@ -260,6 +308,14 @@ class HFSPlusWriter:
             elif e["type"] == T_LINK:
                 rec = (self._key(parent_id, name), self._link_data(e))
             records.append(rec)
+        # Root thread record: key (2, "") data (3, resv, parentID=1, VOLNAME)
+        # (cat_idlookup(2) in hfs_catalog.c:484 searches exactly this).
+        nv = VOLNAME.encode("utf-16-be")
+        rd = bytearray(10 + len(nv))
+        struct.pack_into(">HHI", rd, 0, T_FOLDERTHREAD, 0, 1)
+        struct.pack_into(">H", rd, 8, len(nv) // 2)
+        rd[10:10 + len(nv)] = nv
+        records.append((self._key(2, ""), bytes(rd)))
         for cnid, name, parent in self.threads:
             ttype = T_FOLDERTHREAD if self.entries_by_cid.get(cnid, {}).get("type") == T_FOLDER else T_FILETHREAD
             n = name.encode("utf-16-be")
@@ -268,28 +324,31 @@ class HFSPlusWriter:
             struct.pack_into(">H", d, 8, len(n) // 2)
             d[10:10 + len(n)] = n
             records.append((self._key(cnid, ""), bytes(d)))
-        # case-sensitive order: parentID then raw UTF-16BE name bytes (NOT keyLen)
-        records.sort(key=lambda r: (struct.unpack_from(">I", r[0], 2)[0], r[0][6:]))
+        # xnu compares catalog keys with memcmp over the raw stripped key:
+        # parentID(4) then nameLength(2) THEN the UTF-16BE name bytes.
+        records.sort(key=lambda r: r[0][2:])
         return records
 
     @staticmethod
-    def _pack_level(sep, num_start):
-        """Pack (key, childnum) index records into index nodes.
+    def _pack_level(sep, num_start, height=2):
+        """Pack (key, childnum) index records into index nodes (kind=0).
 
         Returns (packed_nodes, node_nums, next_num).
         """
         out_nodes, out_nums = [], []
-        cur = _Node(kind=1)
+        cur = _Node(kind=0, depth=height)
         used = 0
         num_counter = num_start
         for key, child in sep:
-            rec = (key, struct.pack(">I", child))
-            need = len(key) + 4 + 2
-            if used + need > NODE - 16 and cur.records:
+            # keyLength prefix on index records too (xnu hfs_endian.c:512)
+            rec = (struct.pack(">H", len(key)) + key, b"")
+            rec = (rec[0], struct.pack(">I", child))
+            need = len(key) + 8
+            if used + need + 2 * len(cur.records) > NODE - 16 and cur.records:
                 out_nodes.append(_pack_node(cur))
                 out_nums.append(num_counter)
                 num_counter += 1
-                cur, used = _Node(kind=1), 0
+                cur, used = _Node(kind=0, depth=height), 0
             cur.records.append(rec)
             used += need
         if cur.records:
@@ -302,16 +361,16 @@ class HFSPlusWriter:
         records = self._all_records()
         # leaves
         leaves, leaf_nums = [], []
-        cur = _Node(kind=0xFF)
+        cur = _Node(kind=0xFF, depth=1)
         used = 0
         num = 1
         for key, data in records:
             need = len(key) + len(data) + 2
-            if used + need > NODE - 16 and cur.records:
+            if used + need + 2 * len(cur.records) > NODE - 16 and cur.records:
                 leaves.append(_pack_node(cur))
                 leaf_nums.append(num)
                 num += 1
-                cur, used = _Node(kind=0xFF), 0
+                cur, used = _Node(kind=0xFF, depth=1), 0
             cur.records.append((key, data))
             used += need
         if cur.records:
@@ -324,8 +383,9 @@ class HFSPlusWriter:
         level_nodes, level_nums = leaves, leaf_nums
         depth = 1
         while len(level_nodes) > 1:
-            sep = [(_first_key(nd), n) for nd, n in zip(level_nodes, level_nums)]
-            level_nodes, level_nums, num = self._pack_level(sep, num)
+            sep = [(_first_key(nd, index=depth > 1), n)
+                   for nd, n in zip(level_nodes, level_nums)]
+            level_nodes, level_nums, num = self._pack_level(sep, num, depth + 1)
             all_index_nodes += level_nodes
             all_index_nums += level_nums
             depth += 1
@@ -338,20 +398,26 @@ class HFSPlusWriter:
         alloc_start = self._reserve(bitmap_blocks)
         ext_start = self._reserve(self._extents_blocks)
 
-        # catalog header node: BTHeaderRec@16 depth,root,nodeCount,free,resv,
-        # nodeSize@32,maxKey@34,total@36,leafRecs@40,firstLeaf@44,lastLeaf@48
+        # catalog header node: xnu BTHeaderRec absolute offsets
+        # treeDepth@14 rootNode@20?? no: @16 leafRecords@20 firstLeaf@24
+        # lastLeaf@28 nodeSize@32 maxKey@34 totalNodes@36 freeNodes@40
         chdr = bytearray(256)
-        chdr[8] = 0
-        struct.pack_into(">HHIIIHHIII", chdr, 16,
-                         depth, root_node, catalog_blocks, 0, 0,
-                         NODE, MAXKEY, catalog_blocks, len(leaf_nums), 1)
-        struct.pack_into(">I", chdr, 48, leaf_nums[-1])  # lastLeaf
-        header_rec = bytes(chdr[16:108])
+        struct.pack_into(">HIIIIHHII", chdr, 14,
+                         depth, root_node, len(records), leaf_nums[0], leaf_nums[-1],
+                         NODE, 516, catalog_blocks, 0)
+        chdr[51] = 0xBC                      # keyCompareType: case-sensitive
+        struct.pack_into(">I", chdr, 52, 6)  # bigKeys | variableIndexKeys
+        # Apple header nodes carry 3 reserved records: BTHeaderRec itself,
+        # 128 zero bytes, 128 fill bytes (0xFF catalog / 0x80 extents).
+        cat_records = [(b"", bytes(chdr[14:120])), (b"", b"\x00" * 128),
+                       (b"", b"\xff" * 128)]
 
         # extents B-tree: single empty header node
         eh = bytearray(256)
-        eh[8] = 0
-        struct.pack_into(">HHIIIHHIII", eh, 16, 0, 0, 1, 0, 0, NODE, MAXKEY, 1, 0, 0)
+        struct.pack_into(">HIIIIHHII", eh, 14, 0, 0, 0, 0, 0, NODE, 10, 1, 0)
+        struct.pack_into(">I", eh, 52, 2)    # bigKeys
+        ext_records = [(b"", bytes(eh[14:120])), (b"", b"\x00" * 128),
+                       (b"", b"\x80" * 128)]
 
         with open(self.path, "wb") as f:
             f.truncate(self.size)
@@ -369,13 +435,13 @@ class HFSPlusWriter:
                                 break
                             f.write(b)
             f.seek(cat_start * self.block)
-            f.write(_pack_node(_Node(kind=0), NODE, header_rec))
+            f.write(_pack_node(_Node(kind=1, depth=0, records=cat_records)))
             for nd in leaves:
                 f.write(nd)
             for nd in all_index_nodes:
                 f.write(nd)
             f.seek(ext_start * self.block)
-            f.write(_pack_node(_Node(kind=0), NODE, bytes(eh[16:108])))
+            f.write(_pack_node(_Node(kind=1, depth=0, records=ext_records)))
             bm = bytearray(bitmap_blocks * self.block)
             for s, c in self.nodes_used:
                 for b in range(s, s + c):
@@ -465,7 +531,20 @@ class HFSPlusReader:
                 cnid = struct.unpack_from(">I", data, d + 8)[0] if rtype in (T_FOLDER, T_FILE) else 0
                 uid = struct.unpack_from(">I", data, d + 32)[0]
                 gid = struct.unpack_from(">I", data, d + 36)[0]
-                mode = struct.unpack_from(">I", data, d + 40)[0]
+                perm = struct.unpack_from(">H", data, d + 40)[0]
+                sfold = struct.unpack_from(">H", data, d + 42)[0]
+                # reassemble POSIX mode as the kernel does (specialFold holds
+                # chr/blk device flags; folder/regular come from record type)
+                if rtype == T_FOLDER:
+                    mode = 0o40000 | perm
+                elif sfold & 0x20:
+                    mode = 0o20000 | perm
+                elif sfold & 0x40:
+                    mode = 0o60000 | perm
+                elif (perm & 0xF000) == 0xA000:
+                    mode = perm  # iOS4 inline symlink
+                else:
+                    mode = 0o10000 | perm
                 mtime = struct.unpack_from(">I", data, d + 16)[0]
                 extents = []
                 target = ""

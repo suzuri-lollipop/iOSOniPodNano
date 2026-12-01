@@ -1722,8 +1722,10 @@ get_macho_vnode(
 
 	if ((error = namei(ndp)) != 0) {
 		if (error == ENOENT) {
+			printf("N31EXEC: namei ENOENT path=%s\n", path);
 			error = LOAD_ENOENT;
 		} else {
+			printf("N31EXEC: namei ERR=%d path=%s\n", error, path);
 			error = LOAD_FAILURE;
 		}
 		return(error);

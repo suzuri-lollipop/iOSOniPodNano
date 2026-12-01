@@ -1319,8 +1319,10 @@ exec_activate_image(struct image_params *imgp)
 		   UIO_SYSSPACE, CAST_USER_ADDR_T(imgp->ip_strings), imgp->ip_vfs_context);
 again:
 	error = namei(&nd);
-	if (error)
+	if (error) {
+		printf("N31EXEC: main namei ERR=%d\n", error);
 		goto bad_notrans;
+	}
 	imgp->ip_ndp = &nd;	/* successful namei(); call nameidone() later */
 	imgp->ip_vp = nd.ni_vp;	/* if set, need to vnode_put() at some point */
 
