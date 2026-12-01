@@ -30,13 +30,13 @@ jobs:
 
       - name: Build n31 userspace tools (boot-critical)
         run: |
-          make -C n31 build/libn31ui.dylib
-          make -C n31 build/libn31tls.dylib
-          make -C n31 build/bootstrap.bin
+          make -C n31 "$PWD/build/libn31ui.dylib"
+          make -C n31 "$PWD/build/libn31tls.dylib"
+          make -C n31 "$PWD/build/bootstrap.bin"
 
       - name: Build bluetool (optional)
         continue-on-error: true
-        run: make -C n31 build/n31_bluetool
+        run: make -C n31 "$PWD/build/n31_bluetool"
 
       - name: Stage assets
         run: |
