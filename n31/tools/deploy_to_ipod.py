@@ -51,12 +51,26 @@ if IS_WINDOWS:
     _k32.FlushFileBuffers.restype = ctypes.c_int
 
     def _pread(fd, n, off):
+        """Full POSIX pread(): loop over short reads, advance file position."""
         _set_pos(fd, off)
-        return os.read(fd, n)
+        out = bytearray()
+        while len(out) < n:
+            chunk = os.read(fd, n - len(out))
+            if not chunk:
+                break
+            out += chunk
+        return bytes(out)
 
     def _pwrite(fd, buf, off):
+        """Full POSIX pwrite(): loop over partial CRT writes."""
         _set_pos(fd, off)
-        return os.write(fd, buf)
+        written = 0
+        while written < len(buf):
+            k = os.write(fd, buf[written:])
+            if k <= 0:
+                raise OSError(f"os.write returned {k}")
+            written += k
+        return written
 
     def _set_pos(fd, off):
         if not _k32.SetFilePointerEx(msvcrt.get_osfhandle(fd), off, None, 0):
@@ -328,18 +342,22 @@ def main():
                 end = min(part_len, pos + wave_bytes)
                 t0 = time.monotonic()
                 cur_part_path = mount / "iOS" / part_path.name
-                fs = os.open(src, os.O_RDONLY)
-                fd = os.open(cur_part_path, os.O_CREAT | os.O_RDWR, 0o644)
-                _fd_nocache(fd)
-                cur = pos
-                while cur < end:
-                    take = min(4 * 1024 * 1024, end - cur)
-                    buf = _pread(fs, take, src_base_off + cur)
-                    _pwrite(fd, buf, cur)
-                    cur += len(buf)
-                _fd_sync(fd)
-                os.close(fd)
-                os.close(fs)
+                with open(src, "rb", buffering=0) as sf, \
+                        open(cur_part_path, "r+b" if part_path.exists() else "w+b", buffering=0) as df:
+                    cur = pos
+                    while cur < end:
+                        sf.seek(src_base_off + cur)
+                        df.seek(cur)
+                        take = min(4 * 1024 * 1024, end - cur)
+                        while take > 0:
+                            buf = sf.read(take)
+                            if not buf:
+                                raise RuntimeError(f"Unexpected EOF reading {src}")
+                            df.write(buf)
+                            cur += len(buf)
+                            take -= len(buf)
+                    df.flush()
+                    os.fsync(df.fileno())
                 dt = max(0.01, time.monotonic() - t0)
                 mb = (end - pos) / 1048576.0
                 gpos = (src_base_off + pos) / 1048576.0
