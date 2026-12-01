@@ -83,6 +83,7 @@
  */
 #include <machine/reg.h>
 #include <machine/cpu_capabilities.h>
+#include <kern/misc_protos.h>	/* N31: delay() before init-exec panic */
 
 #include <sys/param.h>
 #include <arm/ios7_compat.h>
@@ -3840,9 +3841,11 @@ load_init_program(proc_t p)
 #if defined(BOARD_CONFIG_QSD8250_LEO)
     printf("Leo boot: init execve returned errno=%d (kernel result only)\n", error);
 #endif
-	if (error)
+	if (error) {
+		delay(3000000);	/* N31: hold the N31EXEC printf on the LCD before panic scroll */
 		panic("Process 1 exec of %s failed, errno %d",
 		      init_program_name, error);
+	}
 }
 
 /*
