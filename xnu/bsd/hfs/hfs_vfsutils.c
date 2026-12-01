@@ -331,6 +331,18 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	signature = SWAP_BE16(vhp->signature);
 	hfs_version = SWAP_BE16(vhp->version);
 
+	/* N31: one-shot volume header diagnostic (boot-log forensics) */
+	printf("N31VH: sig=%c%c attr=0x%x lmv=0x%x jib=%u catStart=%u extStart=%u catBlocks=%u nextAlloc=%u freeBlks=%u\n",
+	       (char)(vhp->signature >> 8), (char)(vhp->signature & 0xff),
+	       (unsigned)SWAP_BE32(vhp->attributes),
+	       (unsigned)SWAP_BE32(vhp->lastMountedVersion),
+	       (unsigned)SWAP_BE32(vhp->journalInfoBlock),
+	       (unsigned)SWAP_BE32(vhp->catalogFile.extents[0].startBlock),
+	       (unsigned)SWAP_BE32(vhp->extentsFile.extents[0].startBlock),
+	       (unsigned)SWAP_BE32(vhp->catalogFile.totalBlocks),
+	       (unsigned)SWAP_BE32(vhp->nextAllocation),
+	       (unsigned)SWAP_BE32(vhp->freeBlocks));
+
 	if (signature == kHFSPlusSigWord) {
 		if (hfs_version != kHFSPlusVersion) {
 			printf("hfs_mount: invalid HFS+ version: %d\n", hfs_version);
