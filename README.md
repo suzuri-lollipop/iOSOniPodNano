@@ -30,6 +30,18 @@ cd iOSOniPodNano
 ./start
 ```
 
+### Windows support
+
+iOS on iPod nano also installs from Windows with no Unix tools required — just [Python 3.10+](https://www.python.org/downloads/) and [Git for Windows](https://git-scm.com/download/win):
+
+```bat
+git clone https://github.com/nfzerox/iOSOniPodNano.git
+cd iOSOniPodNano
+start.cmd install 4
+```
+
+`start.cmd` is the same CLI as `./start`. On Windows, iPhone OS 1 up to iOS 4.2.1 rootfs images are built natively in pure Python (vfdecrypt, UDIF expansion, and the case-sensitive HFS+ volume builder all live in [n31/tools/n31_dmg.py](n31/tools/n31_dmg.py) and [n31/tools/n31_hfs.py](n31/tools/n31_hfs.py)), images are deployed in checkpointed waves with FlushFileBuffers + volume-dismount safety and verified bit-exact via SHA-256. iOS 4.3 and later currently require the macOS path for their mbxglengine GPU shim. Mach-O artifacts that cannot be built on a Windows host (the XNU kernel bundle `xnu_ios.bin`, `bootstrap.bin`, `libn31ui.dylib`, `libn31tls.dylib`, `bluetool`) are downloaded automatically from GitHub Release assets published by the [macos-kernel](.github/workflows/macos-kernel.yml) workflow; enable Actions on your fork and run `gh workflow run macos-kernel.yml` once, or set `N31_CI_REPO` to the repo that publishes them. The NanoEmu emulator remains macOS-only.
+
 ## Contributing to iOS on iPod nano
 
 All contributions are welcome! A physical iPod nano is recommended for hardware qualification, performance tuning and driver bringup, but is not required to contribute! Run `./start` and start iOS in the NanoEmu emulator, and press `h` for home, or `p` for power.
@@ -41,7 +53,7 @@ Good places to start include:
 - Fix layout issues when running apps at the iPod nano display size
 - Improve Bluetooth compatibility with headphones, speakers, and Internet Sharing
 - Support accessories such as Lightning headphones, USB adapters, docks, and more
-- Support installing and developing iOS on iPod nano when using Windows and Linux
+- Support installing and developing iOS on iPod nano when using Linux (Windows installer, wave-deploy, and iPhone OS 1 - iOS 4.2.1 rootfs building are supported)
 
 ## Technical Overview
 

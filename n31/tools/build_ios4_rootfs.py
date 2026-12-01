@@ -434,14 +434,12 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path, keep_l
         ssl_dir = root / "private/etc/ssl"
         ssl_dir.mkdir(parents=True, exist_ok=True)
         mac_ca = Path("/etc/ssl/cert.pem")
-        if not mac_ca.exists() and not IS_WINDOWS:
-            pass
         if not mac_ca.exists() and IS_WINDOWS:
             try:
                 import certifi
                 mac_ca = Path(certifi.where())
-            except Exception:
-                mac_ca = Path("/nonexistent")
+            except ImportError:
+                mac_ca = Path("/nonexistent-ca")
         if mac_ca.exists():
             # Filter to essential modern web roots (~15 CAs, ~25 KiB vs 280 KiB) for 64 MiB DRAM efficiency
             want_roots = (
