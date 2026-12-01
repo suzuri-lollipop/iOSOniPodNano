@@ -16,7 +16,6 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -26,7 +25,63 @@ import subprocess
 import sys
 import tempfile
 import time
-import usb.core
+
+try:
+    import usb.core
+except ImportError:
+    usb = None
+
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+if IS_WINDOWS:
+    import ctypes
+    import msvcrt
+
+    _k32 = ctypes.windll.kernel32
+    _k32.SetFilePointerEx.argtypes = [ctypes.c_void_p, ctypes.c_int64,
+                                      ctypes.POINTER(ctypes.c_int64), ctypes.c_uint32]
+    _k32.SetFilePointerEx.restype = ctypes.c_int
+    _k32.FlushFileBuffers.argtypes = [ctypes.c_void_p]
+    _k32.FlushFileBuffers.restype = ctypes.c_int
+
+    def _pread(fd, n, off):
+        _set_pos(fd, off)
+        return os.read(fd, n)
+
+    def _pwrite(fd, buf, off):
+        _set_pos(fd, off)
+        return os.write(fd, buf)
+
+    def _set_pos(fd, off):
+        if not _k32.SetFilePointerEx(msvcrt.get_osfhandle(fd), off, None, 0):
+            raise OSError(f"SetFilePointerEx failed: {ctypes.WinError()}")
+
+    def _fd_nocache(fd):
+        pass  # Windows cache is dropped by volume lock+dismount per wave
+
+    def _fd_sync(fd):
+        if not _k32.FlushFileBuffers(msvcrt.get_osfhandle(fd)):
+            raise OSError(f"FlushFileBuffers failed: {ctypes.WinError()}")
+else:
+    import fcntl
+
+    _pread = os.pread
+    _pwrite = os.pwrite
+
+    F_NOCACHE = 48
+    F_FULLFSYNC = 51
+
+    def _fd_nocache(fd):
+        fcntl.fcntl(fd, F_NOCACHE, 1)
+
+    def _fd_sync(fd):
+        fcntl.fcntl(fd, F_FULLFSYNC, 0)
 
 F_NOCACHE = 48
 F_FULLFSYNC = 51
@@ -105,14 +160,29 @@ def retail_cold_reboot(mount: Path, disk_spec: str | None = None, nanoapps_dir: 
 
 def checkpoint_reboot(mount: Path, label: str, disk_spec: str | None = None,
                       nanoapps_dir: Path | None = None, vol_uuid: str | None = None) -> tuple[Path, str]:
+    """Per-wave commit point: full cache drop so the iPod FTL persists mappings.
+
+    macOS: 176 MiB O_NOCACHE padding + RetailOS cold reboot checkpoint.
+    Windows: FlushFileBuffers + FSCTL lock/dismount of the volume (equivalent
+    cache-drop semantics without rebooting the device between waves).
+    """
+    if IS_WINDOWS:
+        print(f"[CKPT {label}] FlushFileBuffers + volume dismount checkpoint...", flush=True)
+        t0 = time.monotonic()
+        ipod_vol.clean_unmount(mount, eject=False)
+        time.sleep(1.5)
+        vol = ipod_vol.select_ipod_volume(disk_spec=disk_spec, timeout=30.0,
+                                          nanoapps_dir=nanoapps_dir)
+        print(f"[CKPT {label}] volume remounted in {time.monotonic() - t0:.1f}s", flush=True)
+        return vol["mount"], vol["whole_disk"]
     print(f"[CKPT {label}] Flushing 176 MiB .n31_ftl_flush + clean unmount + RetailOS checkpoint reboot...", flush=True)
     flush_file = mount / ".n31_ftl_flush"
     fp = os.open(flush_file, os.O_CREAT | os.O_RDWR, 0o644)
-    fcntl.fcntl(fp, F_NOCACHE, 1)
+    _fd_nocache(fp)
     pad = bytes(1024 * 1024)
     for i in range(176):
         os.pwrite(fp, pad, i * 1048576)
-    fcntl.fcntl(fp, F_FULLFSYNC, 0)
+    _fd_sync(fp)
     os.close(fp)
     return retail_cold_reboot(mount, disk_spec=disk_spec, nanoapps_dir=nanoapps_dir, vol_uuid=vol_uuid)
 
@@ -122,7 +192,7 @@ def sha256_files(paths: list[Path], nocache: bool = False) -> str:
     for path in paths:
         fd = os.open(path, os.O_RDONLY)
         if nocache:
-            fcntl.fcntl(fd, F_NOCACHE, 1)
+            _fd_nocache(fd)
         try:
             while True:
                 b = os.read(fd, 4 * 1024 * 1024)
@@ -174,8 +244,9 @@ def main():
     elif ipod_vol.find_ipod_volumes():
         target_mounted = True
     if not target_mounted and (
+            usb is not None and
             usb.core.find(idVendor=0x05AC, idProduct=0x1293) is not None or
-            usb.core.find(idVendor=0x05AC, idProduct=0x1337) is not None):
+            usb is not None and usb.core.find(idVendor=0x05AC, idProduct=0x1337) is not None):
         xnu_reboot_to_retail(disk_spec=args.disk, nanoapps_dir=nanoapps_dir)
 
     vol = ipod_vol.select_ipod_volume(disk_spec=args.disk, timeout=30.0, nanoapps_dir=nanoapps_dir, interactive=True)
@@ -259,14 +330,14 @@ def main():
                 cur_part_path = mount / "iOS" / part_path.name
                 fs = os.open(src, os.O_RDONLY)
                 fd = os.open(cur_part_path, os.O_CREAT | os.O_RDWR, 0o644)
-                fcntl.fcntl(fd, F_NOCACHE, 1)
+                _fd_nocache(fd)
                 cur = pos
                 while cur < end:
                     take = min(4 * 1024 * 1024, end - cur)
-                    buf = os.pread(fs, take, src_base_off + cur)
-                    os.pwrite(fd, buf, cur)
+                    buf = _pread(fs, take, src_base_off + cur)
+                    _pwrite(fd, buf, cur)
                     cur += len(buf)
-                fcntl.fcntl(fd, F_FULLFSYNC, 0)
+                _fd_sync(fd)
                 os.close(fd)
                 os.close(fs)
                 dt = max(0.01, time.monotonic() - t0)

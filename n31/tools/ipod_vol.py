@@ -22,6 +22,65 @@ NANOAPPS_REPO_URL = "https://github.com/nfzerox/NanoApps.git"
 FAT32_SPLIT_BYTES = 3584 * 1024 * 1024  # 3.5 GiB (4 KiB aligned, safely < 4 GiB FAT32 limit)
 RETAIL_RESERVE_BYTES = 256 * 1024 * 1024  # Always keep >= 256 MiB free for RetailOS FTL GC
 
+IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.CreateFileW.restype = ctypes.c_void_p
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                      ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                      ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    _kernel32.FlushFileBuffers.argtypes = [ctypes.c_void_p]
+    _kernel32.DeviceIoControl.restype = wintypes.BOOL
+    _kernel32.DeviceIoControl.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                                          wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    _GENERIC_WRITE = 0x40000000
+    _FILE_SHARE_ALL = 0x3
+    _OPEN_EXISTING = 3
+    _DRIVE_REMOVABLE = 2
+
+    def _ctl_code(dev, fn, method=0, acc=0):
+        return (dev << 16) | (acc << 14) | (fn << 2) | method
+
+    FSCTL_LOCK_VOLUME = _ctl_code(0x00000009, 6)
+    FSCTL_DISMOUNT_VOLUME = _ctl_code(0x00000009, 8)
+    IOCTL_STORAGE_LOAD_MEDIA = _ctl_code(0x0000002D, 0x203)
+    IOCTL_STORAGE_EJECT_MEDIA = _ctl_code(0x0000002D, 0x202)
+    IOCTL_STORAGE_GET_DEVICE_NUMBER = _ctl_code(0x0000002D, 0x120)
+
+    def _win_root(mount) -> str:
+        letter = str(mount).rstrip("\\/:")[-1]
+        return f"\\\\.\\{letter}:"
+
+    def _win_open(root, access=_GENERIC_WRITE):
+        h = _kernel32.CreateFileW(root, access, _FILE_SHARE_ALL, None, _OPEN_EXISTING, 0, None)
+        return None if h in (0, -1, None) else h
+
+    def _win_ioctl(h, code) -> bool:
+        got = wintypes.DWORD()
+        return bool(_kernel32.DeviceIoControl(h, code, None, 0, None, 0,
+                                              ctypes.byref(got), None))
+
+    def _win_phys_drive_number(root):
+        h = _win_open(root, access=0)
+        if h is None:
+            return None
+        try:
+            buf = (wintypes.DWORD * 3)()
+            got = wintypes.DWORD()
+            ok = _kernel32.DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, None, 0,
+                                           buf, 12, ctypes.byref(got), None)
+            return int(buf[1]) if ok else None
+        finally:
+            _kernel32.CloseHandle(h)
+
 
 def normalize_os_ver(ver: str) -> str:
     """Normalize CLI/user OS version string ('435' -> '4.3.5')."""
@@ -165,7 +224,9 @@ def _is_ipod_mount(mount: Path) -> bool:
 
 
 def find_ipod_volumes() -> list[dict]:
-    """Return metadata dicts for all currently mounted iPod nano volumes on macOS."""
+    """Return metadata dicts for all currently mounted iPod nano volumes."""
+    if IS_WINDOWS:
+        return _find_ipod_volumes_windows()
     vols: list[dict] = []
     volumes_dir = Path("/Volumes")
     if not volumes_dir.is_dir():
@@ -200,6 +261,48 @@ def find_ipod_volumes() -> list[dict]:
     return vols
 
 
+def _find_ipod_volumes_windows() -> list[dict]:
+    """Windows: removable FAT32 drives that look like an iPod nano volume."""
+    vols: list[dict] = []
+    mask = _kernel32.GetLogicalDrives()
+    for i in range(26):
+        if not (mask >> i) & 1:
+            continue
+        letter = chr(ord("A") + i)
+        root = f"{letter}:\\"
+        if _kernel32.GetDriveTypeW(root) != _DRIVE_REMOVABLE:
+            continue
+        label = ctypes.create_unicode_buffer(261)
+        fsname = ctypes.create_unicode_buffer(261)
+        serial = wintypes.DWORD()
+        maxcomp = wintypes.DWORD()
+        flags = wintypes.DWORD()
+        if not _kernel32.GetVolumeInformationW(root, label, 261, ctypes.byref(serial),
+                                               ctypes.byref(maxcomp), ctypes.byref(flags),
+                                               fsname, 261):
+            continue
+        if (fsname.value or "").upper() not in ("FAT", "FAT32"):
+            continue
+        mount = Path(f"{letter}:")
+        if not _is_ipod_mount(mount):
+            continue
+        st = shutil.disk_usage(mount)
+        num = _win_phys_drive_number(root)
+        vols.append({
+            "mount": mount,
+            "dev": root,
+            "whole_disk": f"\\\\.\\PhysicalDrive{num}" if num is not None else root,
+            "fs_type": "FAT32",
+            "free_bytes": st.free,
+            "total_bytes": st.total,
+            "name": label.value or letter,
+            "uuid": f"{serial.value & 0xFFFFFFFF:08X}",
+            "part_offset_bytes": 0,
+            "images": list_installed_images(mount),
+        })
+    return vols
+
+
 def _match_volume(vols: list[dict], spec: str) -> dict | None:
     s = spec.strip()
     if not s:
@@ -208,6 +311,10 @@ def _match_volume(vols: list[dict], spec: str) -> dict | None:
         if s in (str(v["mount"]), v["name"], v["dev"], v["whole_disk"], v.get("uuid", ""),
                  os.path.basename(v["dev"]), os.path.basename(v["whole_disk"])):
             return v
+        if IS_WINDOWS:
+            s2 = s.rstrip("\\/").upper().rstrip(":") + ":"
+            if s2 == str(v["mount"]).upper():
+                return v
         # Also match e.g. /dev/disk45 against /dev/disk45s2
         if s.startswith("/dev/") and v["dev"].startswith(s):
             return v
@@ -218,6 +325,16 @@ def _match_volume(vols: list[dict], spec: str) -> dict | None:
 
 def try_mount_ipod(disk_spec: str | None = None, nanoapps_dir: Path | None = None) -> None:
     """Attempt to mount an unmounted/ejected iPod nano volume cleanly."""
+    if IS_WINDOWS:
+        # Windows auto-mounts on media insertion; try a storage LOAD_MEDIA on the
+        # physical drive backing the requested letter (re-loads ejected media).
+        root = _win_root(disk_spec) if disk_spec and len(disk_spec.rstrip("\\/:")) == 1 else None
+        if root:
+            h = _win_open(root, access=0)
+            if h is not None:
+                _win_ioctl(h, IOCTL_STORAGE_LOAD_MEDIA)
+                _kernel32.CloseHandle(h)
+        return
     if disk_spec:
         if disk_spec.startswith("/dev/"):
             subprocess.run(["diskutil", "mountDisk", disk_spec], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -292,6 +409,8 @@ def select_ipod_volume(
 
 def clean_unmount(mount: Path, eject: bool = False) -> None:
     """Cleanly sync and unmount/eject an iPod volume (NEVER uses force!)."""
+    if IS_WINDOWS:
+        return _clean_unmount_windows(mount, eject)
     subprocess.run(["sync"], check=False)
     verb = "eject" if eject else "unmount"
     for i in range(10):
@@ -301,6 +420,36 @@ def clean_unmount(mount: Path, eject: bool = False) -> None:
         print(f"  {verb} retry {i+1}: {r.stderr.strip()}", flush=True)
         time.sleep(1.2)
     raise RuntimeError(f"Failed to cleanly {verb} {mount}")
+
+
+def _clean_unmount_windows(mount: Path, eject: bool) -> None:
+    """Flush + lock + dismount the volume (never force); optional media eject."""
+    root = _win_root(mount)
+    last_err = "handle unavailable"
+    for attempt in range(10):
+        h = _win_open(root)
+        if h is None:
+            if eject:
+                return  # volume already gone
+            time.sleep(1.0)
+            continue
+        try:
+            _kernel32.FlushFileBuffers(h)
+            locked = _win_ioctl(h, FSCTL_LOCK_VOLUME)
+            dismounted = False
+            if locked:
+                dismounted = _win_ioctl(h, FSCTL_DISMOUNT_VOLUME)
+            if eject:
+                _win_ioctl(h, IOCTL_STORAGE_EJECT_MEDIA)
+                return
+            if locked and dismounted:
+                return
+            last_err = "volume busy (open files elsewhere); flush only"
+        finally:
+            _kernel32.CloseHandle(h)
+        print(f"  unmount retry {attempt + 1}: {last_err}", flush=True)
+        time.sleep(1.2)
+    raise RuntimeError(f"Failed to cleanly unmount {mount}: {last_err}")
 
 
 def parse_size_mb(text: str) -> int:
@@ -325,6 +474,10 @@ def resize_rootfs_copy(src: Path, target_mb: int, dst: Path) -> Path:
     src_mb = (src.stat().st_size + 1048575) // 1048576
     if target_mb <= src_mb:
         print(f"[size] Requested {target_mb} MiB <= built image size {src_mb} MiB; using built image as-is.", flush=True)
+        return src
+    if IS_WINDOWS:
+        print(f"[size] Windows: on-the-fly HFSX growth unsupported; using built image "
+              f"({src_mb} MiB) as-is. Rebuild with --size-mb {target_mb} to grow.", flush=True)
         return src
     print(f"[size] Expanding {src.name} ({src_mb} MiB -> {target_mb} MiB) into {dst.name} ...", flush=True)
     if dst.exists():

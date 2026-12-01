@@ -1,0 +1,56 @@
+name: macos-kernel
+# Builds the Mach-O boot artifacts that cannot be produced on Windows
+# (XNU kernel -> xnu_ios.bin bundle, bootstrap.bin, n31 dylibs, bluetool)
+# and publishes them as release assets consumed by ./start on Windows.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "xnu/**"
+      - "n31/**"
+      - ".github/workflows/macos-kernel.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  kernel:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: brew install arm-none-eabi-gcc make ninja meson pkg-config
+
+      - name: Build XNU kernel + XBOOT bundle
+        run: make -C n31 kernel bundle
+
+      - name: Build n31 userspace tools (boot-critical)
+        run: |
+          make -C n31 build/libn31ui.dylib
+          make -C n31 build/libn31tls.dylib
+          make -C n31 build/bootstrap.bin
+
+      - name: Build bluetool (optional)
+        continue-on-error: true
+        run: make -C n31 build/n31_bluetool
+
+      - name: Stage assets
+        run: |
+          mkdir -p dist
+          cp build/xnu_ios.bin dist/
+          cp build/bootstrap.bin dist/
+          cp build/libn31ui.dylib dist/
+          cp build/libn31tls.dylib dist/
+          [ -f build/n31_bluetool ] && cp build/n31_bluetool dist/bluetool || true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-latest
+          name: macOS CI kernel bundle
+          prerelease: true
+          files: dist/*

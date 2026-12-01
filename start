@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """iOS on iPod nano (Beta) -- One-click setup, emulator, build, deploy & boot CLI.
 
-Runs on macOS from a fresh checkout with no pre-installed tools assumed.
-Automatically clones NanoApps as a dependency for building the untethered iOS.nanoapp.
+Runs on macOS or Windows from a fresh checkout with no pre-installed tools
+assumed. Automatically clones NanoApps as a dependency for building the
+untethered iOS.nanoapp. On Windows, Mach-O artifacts (XNU kernel bundle, n31
+dylibs) are fetched from the macOS GitHub Actions workflow instead of being
+built locally; rootfs images build natively in pure Python (iOS 1-4).
 
 Commands:
   ./start                     Interactive menu
@@ -30,6 +33,17 @@ ROOT = Path(__file__).resolve().parent
 N31 = ROOT / "n31"
 BUILD = ROOT / "build"
 VENV = ROOT / ".venv"
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    # iPod volume labels may carry non-ASCII names; never crash on legacy consoles.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+VENV_PY = VENV / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+VENV_PIP = VENV / ("Scripts/pip.exe" if IS_WINDOWS else "bin/pip")
+MSYS2_DIR = Path(os.environ.get("MSYS2_DIR", r"C:\msys64"))
 QEMU_BIN = ROOT / "third_party/NanoEmu/emulator/build/qemu-system-arm"
 KERNEL_BIN = BUILD / "xnu-obj/DEVELOPMENT_ARM_S5L8740_N31/mach_kernel"
 BUNDLE_BIN = BUILD / "xnu_ios.bin"
@@ -37,9 +51,9 @@ UBOOT_BIN = BUILD / "uboot/u-boot.bin"
 
 # Re-exec inside the repo-local Python virtualenv when present so pyusb/Pillow
 # are always isolated and PEP 668 compliant.
-if (VENV / "bin/python").exists() and Path(sys.prefix).resolve() != VENV.resolve():
-    os.environ["PATH"] = str(VENV / "bin") + os.pathsep + os.environ.get("PATH", "")
-    os.execv(str(VENV / "bin/python"), [str(VENV / "bin/python"), str(ROOT / "start"), *sys.argv[1:]])
+if VENV_PY.exists() and Path(sys.prefix).resolve() != VENV.resolve():
+    os.environ["PATH"] = str(VENV_PY.parent) + os.pathsep + os.environ.get("PATH", "")
+    os.execv(str(VENV_PY), [str(VENV_PY), str(ROOT / "start"), *sys.argv[1:]])
 
 sys.path.insert(0, str(N31 / "tools"))
 import ipod_vol
@@ -70,6 +84,12 @@ BREW_FORMULAE = [
     ("python3",           "python3"),
 ]
 BREW_LIBS = ["glib", "pixman", "sdl2", "libusb", "openssl@3"]
+
+# Mach-O / kernel artifacts produced by the macOS CI runner (GitHub Actions)
+# and consumed prebuilt on Windows. Publish them as a GitHub Release named
+# 'kernel' (or 'latest'); N31_CI_REPO selects the repo (your fork).
+CI_ASSETS = ["xnu_ios.bin", "bootstrap.bin", "libn31ui.dylib", "libn31tls.dylib",
+             "bluetool"]
 
 
 def _have(cmd: str) -> bool:
@@ -138,7 +158,7 @@ def _brew_installed_formulae() -> set[str]:
 
 
 def _venv_has(mod: str) -> bool:
-    py = VENV / "bin/python"
+    py = VENV_PY
     if not py.exists():
         return False
     return subprocess.run(
@@ -166,6 +186,8 @@ def ensure_nanoapps(check_only: bool = False) -> Path | None:
 
 def cmd_deps(check_only: bool = False, need_emu: bool = True) -> bool:
     """Check and (unless check_only) install every prerequisite from scratch."""
+    if IS_WINDOWS:
+        return _cmd_deps_windows(check_only=check_only, need_emu=need_emu)
     if platform.system() != "Darwin":
         print("ERROR: iOS on iPod nano currently requires macOS (Command Line Tools + hdiutil + HFS+ tools).")
         print("       Linux host support is a great area for community contributions -- see README.md!")
@@ -239,11 +261,11 @@ def cmd_deps(check_only: bool = False, need_emu: bool = True) -> bool:
         ok = False
         if not check_only:
             py_bin = shutil.which("python3") or sys.executable
-            if not (VENV / "bin/python").exists():
+            if not VENV_PY.exists():
                 print(f"  Creating local virtualenv at {VENV}...")
                 _run([py_bin, "-m", "venv", str(VENV)])
             print("  Installing pyusb and pillow into .venv...")
-            _run([str(VENV / "bin/pip"), "install", "--upgrade", "pip", "pyusb", "pillow"])
+            _run([str(VENV_PIP), "install", "--upgrade", "pip", "pyusb", "pillow"])
             ok = _venv_has("usb") and _venv_has("PIL")
 
     # 5. NanoApps dependency (auto-cloned if not present)
@@ -286,11 +308,125 @@ def cmd_deps(check_only: bool = False, need_emu: bool = True) -> bool:
 
 
 def _venv_python() -> str:
-    vp = VENV / "bin/python"
-    return str(vp) if vp.exists() else sys.executable
+    return str(VENV_PY) if VENV_PY.exists() else sys.executable
+
+
+def _ensure_venv_windows() -> bool:
+    if VENV_PY.exists():
+        return True
+    py_bin = shutil.which("python") or shutil.which("python3") or sys.executable
+    print(f"  Creating local virtualenv at {VENV}...")
+    _run([py_bin, "-m", "venv", str(VENV)])
+    _run([str(VENV_PIP), "install", "--upgrade", "pip", "pyusb", "pillow"])
+    return VENV_PY.exists()
+
+
+def _cmd_deps_windows(check_only: bool = False, need_emu: bool = True) -> bool:
+    """Windows prerequisites: Python venv + prebuilt CI Mach-O artifacts.
+
+    No local toolchain is required: the XNU kernel, bootstrap, and n31 dylibs
+    are Mach-O binaries published by the macOS GitHub Actions workflow
+    (.github/workflows/macos-kernel.yml) and fetched into build/ on demand.
+    """
+    ok = True
+    print("\n=== Checking Windows Build & Runtime Dependencies ===")
+    if not check_only:
+        _ensure_venv_windows()
+    print(f"  Python .venv           {'ok' if VENV_PY.exists() else 'MISSING'} ({VENV})")
+    ok = ok and VENV_PY.exists()
+    if ensure_nanoapps(check_only=check_only) is None:
+        ok = False
+    present = [a for a in CI_ASSETS if (BUILD / a).is_file()]
+    missing = [a for a in CI_ASSETS if not (BUILD / a).is_file()]
+    print(f"  Mach-O CI artifacts    {len(present)}/{len(CI_ASSETS)} in {BUILD}"
+          + (f" (missing: {', '.join(missing)} -- fetched on demand)" if missing else ""))
+    if not MSYS2_DIR.is_dir():
+        print("  MSYS2                  not installed (optional: only for rebuilding "
+              "NanoApps apps via make; winget install MSYS2.MSYS2)")
+    else:
+        print(f"  MSYS2                  ok ({MSYS2_DIR})")
+    if need_emu:
+        print("  vendored NanoEmu       not supported on Windows (use './start emu' on macOS)")
+    if not check_only:
+        os.environ["PATH"] = str(VENV_PY.parent) + os.pathsep + os.environ.get("PATH", "")
+    return ok
+
+
+def _ci_repo() -> str:
+    repo = os.environ.get("N31_CI_REPO")
+    if repo:
+        return repo.strip().strip("/")
+    marker = BUILD / "ci_repo.txt"
+    if marker.is_file():
+        return marker.read_text(encoding="utf-8").strip().strip("/")
+    return "nfzerox/iOSOniPodNano"
+
+
+def fetch_ci_artifacts(force: bool = False) -> list[str]:
+    """Download Mach-O boot artifacts (xnu_ios.bin etc.) from a GitHub Release.
+
+    The macOS workflow 'macos-kernel' must exist in N31_CI_REPO (default:
+    upstream; point it at your fork after enabling Actions). Alternatively drop
+    the files into build/ by hand. Returns the list of assets still missing.
+    """
+    import json
+    import urllib.request
+
+    BUILD.mkdir(parents=True, exist_ok=True)
+    missing = [a for a in CI_ASSETS if force or not (BUILD / a).is_file()]
+    if not missing:
+        return []
+    repo = _ci_repo()
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases",
+        headers={"User-Agent": "iOSOniPodNano-start",
+                 "Accept": "application/vnd.github+json"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    urls: dict[str, str] = {}
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            releases = json.loads(r.read().decode("utf-8"))
+        for rel in releases:  # newest first
+            for asset in rel.get("assets", []):
+                if asset["name"] in CI_ASSETS and asset["name"] not in urls:
+                    urls[asset["name"]] = asset["browser_download_url"]
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [ci] release listing failed for {repo}: {exc}")
+    for name in missing:
+        dest = BUILD / name
+        url = urls.get(name)
+        if not url:
+            continue
+        print(f"  [ci] downloading {name} from {repo} ...")
+        dreq = urllib.request.Request(url, headers={"User-Agent": "iOSOniPodNano-start"})
+        if token:
+            dreq.add_header("Authorization", f"Bearer {token}")
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        with urllib.request.urlopen(dreq, timeout=300) as r, open(tmp, "wb") as fh:
+            shutil.copyfileobj(r, fh, 1024 * 1024)
+        tmp.replace(dest)
+    still = [a for a in CI_ASSETS if not (BUILD / a).is_file()]
+    if still:
+        print(f"  [ci] still missing: {', '.join(still)}")
+        print(f"  [ci] run the macOS kernel workflow in {repo} (gh workflow run "
+              "macos-kernel.yml) or place the files in build/ manually.")
+    return still
+
+
+def _env_with_msys2() -> dict[str, str]:
+    env = os.environ.copy()
+    for sub in ("ucrt64/bin", "usr/bin"):
+        p = MSYS2_DIR / sub
+        if p.is_dir():
+            env["PATH"] = str(p) + os.pathsep + env.get("PATH", "")
+    return env
 
 
 def _env_with_brew() -> dict[str, str]:
+    if IS_WINDOWS:
+        return _env_with_msys2()
     _ensure_brew_in_path()
     env = os.environ.copy()
     prefix = _brew_prefix()
@@ -302,6 +438,13 @@ def _env_with_brew() -> dict[str, str]:
 
 
 def ensure_kernel_and_tools(need_uboot: bool = False):
+    if IS_WINDOWS:
+        # Mach-O artifacts cannot be built on Windows: fetch the macOS CI
+        # build instead (GitHub Release assets, see fetch_ci_artifacts()).
+        cmd_deps(check_only=False, need_emu=False)
+        print("\n=== Fetching XNU kernel bundle & n31 Mach-O tools (macOS CI) ===")
+        fetch_ci_artifacts()
+        return
     cmd_deps(check_only=False, need_emu=False)
     env = _env_with_brew()
     print("\n=== Building XNU Kernel, Bundle & N31 Userspace Tools ===")
@@ -312,6 +455,8 @@ def ensure_kernel_and_tools(need_uboot: bool = False):
 
 
 def ensure_nanoemu():
+    if IS_WINDOWS:
+        sys.exit("ERROR: The NanoEmu emulator build requires macOS (see README).")
     cmd_deps(check_only=False, need_emu=True)
     if QEMU_BIN.is_file():
         return
@@ -340,6 +485,8 @@ def rootfs_image_path(ver: str) -> Path:
 
 def ensure_bt_firmware():
     """Auto-dump Broadcom BCM2076B1 PatchRAM from connected iPod's live RetailOS RAM if missing."""
+    if IS_WINDOWS:
+        return
     hcd_repo = N31 / "firmware/bcm2076b1_patchram.hcd"
     hcd_build = BUILD / "firmware/bcm2076b1_patchram.hcd"
     if hcd_repo.is_file() or hcd_build.is_file():
@@ -365,12 +512,19 @@ def ensure_rootfs(ver: str, force: bool = False) -> Path:
         print(f"\n[rootfs] Using existing {label} image: {out} ({mb:.0f} MiB)")
         return out
 
-    ensure_kernel_and_tools(need_uboot=False)
+    if IS_WINDOWS:
+        # Pure-Python HFS+ builder needs no Mach-O toolchain on the host.
+        cmd_deps(check_only=False, need_emu=False)
+    else:
+        ensure_kernel_and_tools(need_uboot=False)
     ensure_bt_firmware()
     sys.path.insert(0, str(N31 / "tools"))
     from ipsw_fetch import ensure_mbxglengine_from_ios421
 
     if needs_mbx:
+        if IS_WINDOWS:
+            sys.exit(f"ERROR: iOS {label} requires mbxglengine (macOS-only extraction path). "
+                     "iOS 1-4 build natively on Windows.")
         ensure_mbxglengine_from_ios421(ROOT, BUILD)
 
     out = BUILD / ipod_vol.build_img_name(v)
@@ -559,6 +713,9 @@ def cmd_nanoboot(
 
 
 def cmd_reboot():
+    if IS_WINDOWS:
+        sys.exit("ERROR: on Windows reboot via NanoApps: "
+                 "python <NanoApps>/tools/device_reboot.py")
     cmd_deps(check_only=False, need_emu=False)
     print("\n=== Rebooting iPod from iOS back to RetailOS ===")
     _run(
@@ -741,7 +898,7 @@ def main():
     sub.add_parser("build", help="Build ld64, mbedTLS, XNU kernel, bundle, and n31 tools")
     sub.add_parser("build-emu", help="Build vendored NanoEmu (third_party/NanoEmu)")
 
-    p_deps = sub.add_parser("deps", help="Check or install all macOS, Python & NanoApps dependencies")
+    p_deps = sub.add_parser("deps", help="Check or install all host, Python & NanoApps dependencies")
     p_deps.add_argument("--check", action="store_true", help="Only report status without installing")
 
     sub.add_parser("reboot", help="Reboot connected iPod from iOS back to RetailOS")

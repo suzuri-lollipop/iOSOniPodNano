@@ -14,7 +14,10 @@ Usage:
         [--copy-to-ipod]
 """
 import argparse
-import fcntl
+try:
+    import fcntl  # macOS only; Windows uses FlushFileBuffers
+except ImportError:
+    fcntl = None
 import os
 from pathlib import Path
 import sys as _n31_sys
@@ -31,6 +34,8 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+
+IS_WINDOWS = os.name == "nt"
 
 N31 = Path(__file__).resolve().parent.parent
 REPO = N31.parent
@@ -143,6 +148,8 @@ def run(cmd, **kw):
 
 
 def ensure_vfdecrypt() -> Path:
+    if IS_WINDOWS:
+        return None  # pure-Python n31_dmg.vfdecrypt_file is used instead
     BUILD.mkdir(parents=True, exist_ok=True)
     out = BUILD / "vfdecrypt"
     src = N31 / "tools/vfdecrypt.c"
@@ -151,7 +158,16 @@ def ensure_vfdecrypt() -> Path:
     return out
 
 
-def ensure_bluetool(ld_wrapper: Path) -> Path:
+def ensure_bluetool(ld_wrapper: Path) -> Path | None:
+    if IS_WINDOWS:
+        # ARM Mach-O link needs ld64 (macOS) or CI release assets; the
+        # standalone bluetool is optional, boot does not depend on it.
+        out = BUILD / "n31_bluetool"
+        if out.exists():
+            return out
+        print("  [note] n31_bluetool not present on Windows (optional; "
+              "fetch from CI release assets to enable Bluetooth tool)")
+        return None
     BUILD.mkdir(parents=True, exist_ok=True)
     out = BUILD / "n31_bluetool"
     obj = BUILD / "n31_bluetool.o"
@@ -321,8 +337,9 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path, keep_l
 
     # 9. Bluetooth: standalone N31 BlueTool + BCM2076B1 PatchRAM + BTServer LaunchDaemon
     bt_dst = root / "usr/sbin/BlueTool"
-    shutil.copyfile(bluetool_bin, bt_dst)
-    os.chmod(bt_dst, 0o755)
+    if bluetool_bin is not None:
+        shutil.copyfile(bluetool_bin, bt_dst)
+        os.chmod(bt_dst, 0o755)
 
     fw_dir = root / "usr/share/firmware/bluetooth"
     fw_dir.mkdir(parents=True, exist_ok=True)
@@ -417,6 +434,14 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path, keep_l
         ssl_dir = root / "private/etc/ssl"
         ssl_dir.mkdir(parents=True, exist_ok=True)
         mac_ca = Path("/etc/ssl/cert.pem")
+        if not mac_ca.exists() and not IS_WINDOWS:
+            pass
+        if not mac_ca.exists() and IS_WINDOWS:
+            try:
+                import certifi
+                mac_ca = Path(certifi.where())
+            except Exception:
+                mac_ca = Path("/nonexistent")
         if mac_ca.exists():
             # Filter to essential modern web roots (~15 CAs, ~25 KiB vs 280 KiB) for 64 MiB DRAM efficiency
             want_roots = (
@@ -451,16 +476,26 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path, keep_l
     # (with zero overhead on pure-C system daemons).
     n31ui_bin = BUILD / "libn31ui.dylib"
     if not n31ui_bin.exists():
-        subprocess.run(["make", "-C", str(N31), str(n31ui_bin)], check=True)
+        if IS_WINDOWS:
+            print("  [warn] libn31ui.dylib missing (boot-critical UI adapter: "
+                  "fetch from CI release assets into build/ and rebuild)")
+        else:
+            subprocess.run(["make", "-C", str(N31), str(n31ui_bin)], check=True)
     ui_dst = root / "usr/lib/libn31ui.dylib"
-    shutil.copyfile(n31ui_bin, ui_dst)
-    os.chmod(ui_dst, 0o755)
-    sb_ld_path = ld_dir / "com.apple.SpringBoard.plist"
-    sb_ld_cur = plistlib.loads(sb_ld_path.read_bytes())
-    dyld_libs = ["/usr/lib/libn31ui.dylib"]
+    dyld_libs = []
+    if n31ui_bin.exists():
+        shutil.copyfile(n31ui_bin, ui_dst)
+        os.chmod(ui_dst, 0o755)
+        dyld_libs.append("/usr/lib/libn31ui.dylib")
     if (root / "usr/lib/libn31tls.dylib").exists():
         dyld_libs.append("/usr/lib/libn31tls.dylib")
-    sb_ld_cur.setdefault("EnvironmentVariables", {})["DYLD_INSERT_LIBRARIES"] = ":".join(dyld_libs)
+    sb_ld_path = ld_dir / "com.apple.SpringBoard.plist"
+    sb_ld_cur = plistlib.loads(sb_ld_path.read_bytes())
+    if dyld_libs:
+        sb_ld_cur.setdefault("EnvironmentVariables", {})["DYLD_INSERT_LIBRARIES"] = ":".join(dyld_libs)
+    else:
+        sb_ld_cur.setdefault("EnvironmentVariables", {}).pop("DYLD_INSERT_LIBRARIES", None)
+        print("  [warn] DYLD_INSERT_LIBRARIES not injected (no n31 dylibs present)")
     sb_ld_path.write_bytes(plistlib.dumps(sb_ld_cur, fmt=plistlib.FMT_BINARY))
 
     # 10c. Native 240x432 3x3 Home Screen & 3-icon Dock (offline-first iOS 6 spirit):
@@ -559,6 +594,14 @@ def copy_to_ipod_safe(src: Path, dst: Path):
     done = 0
     since_sync = 0
     chunk_sz = 1024 * 1024
+
+    def _flush(fo):
+        if fcntl is not None:
+            fcntl.fcntl(fo.fileno(), fcntl.F_FULLFSYNC)
+        else:  # Windows: FlushFileBuffers
+            import ctypes
+            ctypes.windll.kernel32.FlushFileBuffers(int(fo._handle))
+
     with open(src, "rb") as fi, open(dst, "wb", buffering=0) as fo:
         while True:
             buf = fi.read(chunk_sz)
@@ -568,11 +611,101 @@ def copy_to_ipod_safe(src: Path, dst: Path):
             done += len(buf)
             since_sync += len(buf)
             if since_sync >= 32 * 1024 * 1024:
-                fcntl.fcntl(fo.fileno(), fcntl.F_FULLFSYNC)
+                _flush(fo)
                 since_sync = 0
                 print(f"  synced {done // 1048576}/{total // 1048576} MiB", end="\r", flush=True)
-        fcntl.fcntl(fo.fileno(), fcntl.F_FULLFSYNC)
+        _flush(fo)
     print(f"\n  done ({done // 1048576} MiB synced cleanly).")
+
+
+def _install_windows_metadata_shims(stage: Path, meta: dict):
+    """Route os.chmod/os.symlink through the sidecar (NTFS can't store POSIX)."""
+    stage = Path(stage)
+    orig_chmod, orig_symlink = os.chmod, os.symlink
+
+    def _rel(path):
+        try:
+            r = Path(os.path.relpath(str(path), str(stage))).as_posix()
+        except ValueError:
+            return None
+        return "" if r == "." else r
+
+    def chmod_shim(path, mode, **kw):
+        rel = _rel(path)
+        if rel is not None:
+            ent = meta.setdefault(rel, {"k": "f"})
+            ent["m"] = (ent.get("m", 0o100644) & ~0o7777) | (mode & 0o7777)
+        try:
+            orig_chmod(path, mode)
+        except OSError:
+            pass
+
+    def symlink_shim(target, path, *a, **k):
+        rel = _rel(path)
+        meta[rel] = {"k": "l", "l": str(target), "u": 0, "g": 0, "t": 0,
+                     "m": 0o120777}
+        Path(str(path)).mkdir(parents=True, exist_ok=True)
+
+    os.chmod = chmod_shim
+    os.symlink = symlink_shim
+    return orig_chmod, orig_symlink
+
+
+def build_windows(args, patchram_hcd):
+    """Windows pipeline: pure-Python decrypt/extract/patch/HFS+ build."""
+    import json
+
+    import n31_dmg
+    import n31_hfs
+
+    work = BUILD / "ios4_work"
+    work.mkdir(parents=True, exist_ok=True)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"[1/5] Obtaining decrypted rootfs HFS partition ({ROOTFS_DMG_NAME})...")
+    if args.reuse_src:
+        src_hfs = Path(args.reuse_src)
+        if not src_hfs.is_file():
+            raise SystemExit(f"--reuse-src not found: {src_hfs}")
+        print(f"  reusing {src_hfs}")
+    else:
+        src_hfs = work / "src_rootfs.hfs"
+        n31_dmg.decrypt_rootfs_from_ipsw(args.ipsw, ROOTFS_DMG_NAME, src_hfs,
+                                         work / "dmg")
+
+    stage = work / "stage"
+    meta_file = stage / ".n31_meta.json"
+    if args.restage or not meta_file.is_file():
+        print("[2/5] Staging stock iOS 4.2.1 filesystem to NTFS...")
+        shutil.rmtree(stage, ignore_errors=True)
+        meta = n31_hfs.stage_from_hfs(src_hfs, stage)
+    else:
+        print("[2/5] Reusing staged tree (delete build/ios4_work/stage to force)")
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+
+    print("[3/5] Applying N31 iOS 4.2.1 rootfs patches...")
+    orig = _install_windows_metadata_shims(stage, meta)
+    try:
+        bluetool = ensure_bluetool(args.ld_wrapper)
+        apply_n31_patches(stage, bluetool, patchram_hcd, args.keep_lockscreen)
+        (stage / ".n31_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    finally:
+        os.chmod, os.symlink = orig
+
+    print(f"[4/5] Building {args.size_mb} MiB case-sensitive HFS+ image -> {args.out}")
+    n31_hfs.stage_to_hfs(stage, args.out, args.size_mb, meta=meta)
+
+    print("[5/5] Fixing HFS+ catalog UIDs/GIDs (root/mobile)...")
+    run([sys.executable, N31 / "tools/hfs_fix_owners.py", args.out])
+
+    import n31_hfs as _h
+    r = _h.HFSPlusReader(args.out)
+    n_files = sum(1 for e in r.walk_all() if e[1] == "f")
+    r.close()
+    print(f"SUCCESS: Built N31 iOS 4.2.1 rootfs -> {args.out} "
+          f"({args.out.stat().st_size // 1048576} MiB, {n_files} files)")
+    if args.copy_to_ipod:
+        copy_to_ipod_safe(args.out, Path("D:/ios4.img"))
 
 
 def main():
@@ -591,13 +724,21 @@ def main():
     ap.add_argument("--keep-lockscreen", action="store_true", default=True,
                     help="Keep stock lockscreen enabled instead of SBDontLockEver=true")
     ap.add_argument("--copy-to-ipod", action="store_true",
-                    help="Also safely copy the built image to /Volumes/iPod/ios4.img")
+                    help="Also safely copy the built image to the iPod volume")
+    ap.add_argument("--reuse-src", type=Path, default=None,
+                    help="Windows: reuse an already-extracted src_rootfs.hfs (skips IPSW/DMG steps)")
+    ap.add_argument("--restage", action="store_true",
+                    help="Windows: force re-staging of the NTFS tree")
     args = ap.parse_args()
 
     args.ipsw = ensure_ipsw(args.ipsw, IPSW_URL)
     patchram_hcd = N31 / "firmware/bcm2076b1_patchram.hcd"
     if not patchram_hcd.exists():
         patchram_hcd = BUILD / "firmware/bcm2076b1_patchram.hcd"
+
+    if IS_WINDOWS:
+        build_windows(args, patchram_hcd)
+        return
 
     vfdecrypt = ensure_vfdecrypt()
     bluetool = ensure_bluetool(args.ld_wrapper)
