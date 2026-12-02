@@ -308,6 +308,10 @@ MtVolErr:
 //
 //
 //*******************************************************************************
+/* N31: volume header snapshot, published for the panic banner (the scrolling
+ * console these printfs go to is unreadable on video; the panic screen is). */
+u_int32_t gN31VhSig, gN31VhVer, gN31VhAttr, gN31VhLmv, gN31VhJib;
+u_int32_t gN31VhVols, gN31VhCatStart, gN31VhCatBlocks;
 
 OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	off_t embeddedOffset, u_int64_t disksize, __unused struct proc *p, void *args, kauth_cred_t cred)
@@ -339,6 +343,14 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 		static int  n31_vh_dumps = 0;
 
 		if (n31_vh_dumps++ < 2) {
+			gN31VhSig       = (u_int32_t)signature;
+			gN31VhVer       = (u_int32_t)hfs_version;
+			gN31VhAttr      = SWAP_BE32(vhp->attributes);
+			gN31VhLmv       = SWAP_BE32(vhp->lastMountedVersion);
+			gN31VhJib       = SWAP_BE32(vhp->journalInfoBlock);
+			gN31VhVols      = SWAP_BE32(vhp->totalBlocks);
+			gN31VhCatStart  = SWAP_BE32(vhp->catalogFile.extents[0].startBlock);
+			gN31VhCatBlocks = SWAP_BE32(vhp->catalogFile.totalBlocks);
 			printf("N31VH: sig=%c%c ver=%u attr=0x%x lmv=0x%x jib=%u\n",
 			       (char)(signature >> 8), (char)(signature & 0xff),
 			       (unsigned)hfs_version,
@@ -352,7 +364,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 			       (unsigned)SWAP_BE32(vhp->catalogFile.totalBlocks),
 			       (unsigned)SWAP_BE32(vhp->nextAllocation),
 			       (unsigned)SWAP_BE32(vhp->freeBlocks));
-			delay(3000000);	/* N31: hold the VH dump so it can be photographed */
+			delay(1000000);	/* N31: brief hold; the banner is the real readout */
 		}
 	}
 

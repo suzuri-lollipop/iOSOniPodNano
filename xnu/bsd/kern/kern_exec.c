@@ -1289,6 +1289,8 @@ char		gN31NameiPath[64];		/* path that failed namei()		*/
 int		gN31InitProbe[8];		/* vnode_lookup() err, per path below	*/
 u_int64_t	gN31InitSize;			/* /sbin/launchd size, as the kernel sees it */
 char		gN31RootFs[16] = "none";	/* fs type of rootvp			*/
+u_int32_t	gN31InitMagic;			/* first 4 bytes of a probed binary	*/
+int		gN31InitMagicFrom = -1;		/* which probe index it came from	*/
 
 static const char *const gN31InitPaths[8] = {
 	"/sbin", "/sbin/launchd", "/SBIN", "/bin",
@@ -1314,14 +1316,33 @@ n31_init_forensics(void)
 				(void) vnode_size(vp, &sz, ctx);
 				gN31InitSize = (u_int64_t)sz;
 			}
+			/* Read the first words: this walks the data fork extents,
+			 * so 0xfeedface proves the deep NAND read path end to end. */
+			if (gN31InitMagicFrom < 0 && (i == 1 || i == 4)) {
+				char	buf[16];
+				int	resid = 0;
+				if (vn_rdwr(UIO_READ, vp, buf, (int)sizeof(buf),
+					    (off_t)0, UIO_SYSSPACE, IO_NODELOCKED,
+					    vfs_context_ucred(ctx), &resid,
+					    vfs_context_proc(ctx)) == 0 &&
+				    resid <= (int)sizeof(buf) - 4) {
+					gN31InitMagic =
+					    ((u_int32_t)(unsigned char)buf[0] << 24) |
+					    ((u_int32_t)(unsigned char)buf[1] << 16) |
+					    ((u_int32_t)(unsigned char)buf[2] << 8) |
+					    (u_int32_t)(unsigned char)buf[3];
+					gN31InitMagicFrom = i;
+				}
+			}
 			(void) vnode_put(vp);
 		}
 	}
 	if (rootvp)
 		vnode_vfsname(rootvp, gN31RootFs);
 
-	printf("N31P1 root=%s sz=%u ni=%d\n", gN31RootFs,
-	       (unsigned)gN31InitSize, gN31NameiErr);
+	printf("N31P1 root=%s sz=%u ni=%d mg=%x from=%d\n", gN31RootFs,
+	       (unsigned)gN31InitSize, gN31NameiErr, gN31InitMagic,
+	       gN31InitMagicFrom);
 	printf("N31P1 p0=%s:%d p1=%s:%d p2=%s:%d p3=%s:%d\n",
 	       gN31InitPaths[0], gN31InitProbe[0], gN31InitPaths[1], gN31InitProbe[1],
 	       gN31InitPaths[2], gN31InitProbe[2], gN31InitPaths[3], gN31InitProbe[3]);

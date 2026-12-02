@@ -225,12 +225,156 @@ static void n31_persist_panic_log(void)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/*
+ * Panic-screen forensics banner.
+ *
+ * Debugger() prints a backtrace plus ~40 lines of boilerplate, which pushes
+ * every interesting printf out of the 43-line log tail the panic splash can
+ * show (the panic message itself included).  So the diagnostics are appended
+ * to the log *here*, after all that noise: they land at the bottom of the
+ * screen, which is held for ~15s, and inside the DRAM panic log.
+ *
+ * Pure memory writes through n31_logbuf_append() - no kprintf, no locks, no
+ * allocation, because this runs with interrupts masked in panic context.
+ */
+static void n31_log_putc(char c)
+{
+    if (gN31LogBase)
+        n31_logbuf_append(gN31LogBase, c);
+}
+
+static void n31_log_puts(const char *s)
+{
+    while (s && *s)
+        n31_log_putc(*s++);
+}
+
+static void n31_log_putu(uint32_t v)
+{
+    char tmp[12];
+    int  n = 0;
+
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v && n < 11);
+    while (n > 0)
+        n31_log_putc(tmp[--n]);
+}
+
+static void n31_log_puti(int32_t v)
+{
+    if (v < 0) {
+        n31_log_putc('-');
+        n31_log_putu((uint32_t)(-v));
+    } else {
+        n31_log_putu((uint32_t)v);
+    }
+}
+
+static void n31_log_putx(uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+
+    n31_log_puts("0x");
+    for (int i = 7; i >= 0; i--)
+        n31_log_putc(hex[(v >> (i * 4)) & 0xfu]);
+}
+
+static void n31_panic_banner(void)
+{
+    extern int      gN31NameiErr;
+    extern char     gN31NameiPath[64];
+    extern int      gN31InitProbe[8];
+    extern uint64_t gN31InitSize;
+    extern char     gN31RootFs[16];
+    extern uint32_t gN31InitMagic;
+    extern int      gN31InitMagicFrom;
+    extern uint32_t gN31VhSig, gN31VhVer, gN31VhAttr, gN31VhLmv, gN31VhJib;
+    extern uint32_t gN31VhVols, gN31VhCatStart, gN31VhCatBlocks;
+
+    volatile struct n31_log_hdr *h;
+    volatile const char         *d;
+    uint32_t                     wpos;
+    int32_t                      at = -1;
+
+    if (!gN31LogBase)
+        return;
+
+    n31_log_puts("\nN31PANIC ni=");
+    n31_log_puti(gN31NameiErr);
+    n31_log_puts(" p=");
+    for (int i = 0; i < 8; i++) {
+        n31_log_puti(gN31InitProbe[i]);
+        n31_log_putc(i < 7 ? ',' : ' ');
+    }
+    n31_log_puts("fs=");
+    n31_log_puts(gN31RootFs);
+    n31_log_puts(" sz=");
+    n31_log_putu((uint32_t)gN31InitSize);
+    n31_log_puts(" mg=");
+    n31_log_putx(gN31InitMagic);
+    n31_log_putc('/');
+    n31_log_puti(gN31InitMagicFrom);
+
+    n31_log_puts("\nN31PANIC vh=");
+    n31_log_putc((char)(gN31VhSig >> 8));
+    n31_log_putc((char)(gN31VhSig & 0xffu));
+    n31_log_putc('/');
+    n31_log_putu(gN31VhVer);
+    n31_log_puts(" attr=");
+    n31_log_putx(gN31VhAttr);
+    n31_log_puts(" lmv=");
+    n31_log_putx(gN31VhLmv);
+    n31_log_puts(" jib=");
+    n31_log_putu(gN31VhJib);
+    n31_log_puts(" vols=");
+    n31_log_putu(gN31VhVols);
+    n31_log_puts(" cat=");
+    n31_log_putu(gN31VhCatStart);
+    n31_log_putc('/');
+    n31_log_putu(gN31VhCatBlocks);
+
+    n31_log_puts("\nN31PANIC path=");
+    n31_log_puts(gN31NameiPath);
+    n31_log_putc('\n');
+
+    /* Re-emit the panic() message itself: it was printed above the backtrace
+     * and is therefore no longer on screen. */
+    h = (volatile struct n31_log_hdr *)gN31LogBase;
+    wpos = h->wpos;
+    if (wpos > N31_LOGBUF_MAX)
+        return;
+    d = (volatile const char *)(gN31LogBase + 8u);
+    for (int32_t i = (int32_t)wpos - 7; i >= 0; i--) {
+        if (d[i] == '\n' && d[i + 1] == 'p' && d[i + 2] == 'a' &&
+            d[i + 3] == 'n' && d[i + 4] == 'i' && d[i + 5] == 'c') {
+            at = i + 1;
+            break;
+        }
+    }
+    if (at < 0)
+        return;
+    n31_log_puts("N31MSG ");
+    int32_t end = at + 140;
+    if (end > (int32_t)wpos)
+        end = (int32_t)wpos;
+    for (int32_t j = at; j < end; j++) {
+        char c = d[j];
+        if (c == '\n' || c == '\0')
+            break;
+        n31_log_putc(c);
+    }
+    n31_log_putc('\n');
+}
+
 void n31_panic_halt(void)
 {
     extern void n31_usb_blk_poll_idle(void);
     extern void n31_usb_blk_ensure_ep0(void);
     n31_blk_flush_for_reboot();
     __asm__ volatile("cpsid aif" ::: "memory");
+    n31_panic_banner();
     n31_persist_panic_log();
     clock_initialized = FALSE; /* force synchronous 20ms DSI flush */
     gN31GraphicsActive = 0;
