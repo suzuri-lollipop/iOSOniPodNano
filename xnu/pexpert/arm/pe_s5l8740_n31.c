@@ -292,6 +292,9 @@ static void n31_panic_banner(void)
     extern int      gN31InitMagicFrom;
     extern uint32_t gN31VhSig, gN31VhVer, gN31VhAttr, gN31VhLmv, gN31VhJib;
     extern uint32_t gN31VhVols, gN31VhCatStart, gN31VhCatBlocks;
+    extern int      gN31MountStage;
+    extern int      gN31MountErr;
+    extern char     gN31MountFs[16];
 
     volatile struct n31_log_hdr *h;
     volatile const char         *d;
@@ -334,6 +337,15 @@ static void n31_panic_banner(void)
     n31_log_putu(gN31VhCatStart);
     n31_log_putc('/');
     n31_log_putu(gN31VhCatBlocks);
+
+    /* Where the root mount stopped and with what errno: without this the
+     * "no such file" from exec only says the root vnode is missing. */
+    n31_log_puts("\nN31PANIC mnt=");
+    n31_log_puti(gN31MountStage);
+    n31_log_putc(',');
+    n31_log_puti(gN31MountErr);
+    n31_log_puts(" tried=");
+    n31_log_puts(gN31MountFs);
 
     n31_log_puts("\nN31PANIC path=");
     n31_log_puts(gN31NameiPath);

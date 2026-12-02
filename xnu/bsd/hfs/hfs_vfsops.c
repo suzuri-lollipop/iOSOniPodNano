@@ -184,6 +184,13 @@ hfs_mountroot(mount_t mp, vnode_t rvp, vfs_context_t context)
 	int error;
 
 	if ((error = hfs_mountfs(rvp, mp, NULL, 0, context))) {
+		/* N31: park the failure for the panic banner (see hfs_vfsutils.c). */
+		{
+			extern int gN31MountStage, gN31MountErr;
+
+			gN31MountStage = 51;
+			gN31MountErr = error;
+		}
 		if (HFS_MOUNT_DEBUG) {
 			printf("hfs_mountroot: hfs_mountfs returned %d, rvp (%p) name (%s) \n", 
 					error, rvp, (rvp->v_name ? rvp->v_name : "unknown device"));
@@ -1937,6 +1944,15 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
 	hfsmp->hfs_last_mounted_mtime = hfsmp->hfs_mtime;
 
 	if ( retval ) {
+		/* N31: the volume mount failed; the errno decides the diagnosis
+		 * (EINVAL = rejected header/flags, EIO = block layer, EPERM/EBADF
+		 * = a malformed system file such as an empty extents B-tree). */
+		{
+			extern int gN31MountStage, gN31MountErr;
+
+			gN31MountStage = 60;
+			gN31MountErr = retval;
+		}
 		if (HFS_MOUNT_DEBUG) { 
 			printf("hfs_mountfs: encountered failure %d \n", retval);
 		}
@@ -2070,6 +2086,14 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
 	return (0);
 
 error_exit:
+	/* N31: any hfs_mountfs failure lands here.  Stage only - retval is not
+	 * set on every path that reaches this label. */
+	{
+		extern int gN31MountStage;
+
+		if (gN31MountStage < 60)
+			gN31MountStage = 61;
+	}
 	if (bp)
 		buf_brelse(bp);
 	if (mdbp)

@@ -313,6 +313,19 @@ MtVolErr:
 u_int32_t gN31VhSig, gN31VhVer, gN31VhAttr, gN31VhLmv, gN31VhJib;
 u_int32_t gN31VhVols, gN31VhCatStart, gN31VhCatBlocks;
 
+/* N31: root-mount forensics.  These printfs go to a console that scrolls off
+ * the panic screen, so the last checkpoint and its errno are parked here and
+ * read out by n31_panic_banner() once the device is stopped:
+ *   31  vfs_mountroot is calling this fstype's vfc_mountroot (gN31MountFs)
+ *   40  vfs_mountroot succeeded, root is mounted
+ *   51  hfs_mountroot: hfs_mountfs failed (gN31MountErr = errno)
+ *   60  hfs_mountfs: the volume mount itself failed (gN31MountErr = errno)
+ *   61  hfs_mountfs: failed before the volume mount was reached
+ */
+int  gN31MountStage;
+int  gN31MountErr;
+char gN31MountFs[16] = "none";
+
 OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	off_t embeddedOffset, u_int64_t disksize, __unused struct proc *p, void *args, kauth_cred_t cred)
 {

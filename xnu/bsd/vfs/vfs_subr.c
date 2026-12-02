@@ -1069,6 +1069,19 @@ vfs_mountroot(void)
 		if (vfsp->vfc_mountroot == NULL)
 			continue;
 
+		/* N31: remember which fstype is about to be attempted; with the
+		 * errno recorded below the panic banner says who refused the
+		 * root volume and with what error. */
+		{
+			extern int gN31MountStage;
+			extern char gN31MountFs[16];
+			unsigned n31_i;
+
+			for (n31_i = 0; n31_i + 1 < sizeof(gN31MountFs) && vfsp->vfc_name[n31_i]; n31_i++)
+				gN31MountFs[n31_i] = (char)vfsp->vfc_name[n31_i];
+			gN31MountFs[n31_i] = '\0';
+			gN31MountStage = 31;
+		}
 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
 		mp->mnt_devvp = rootvp;
 
@@ -1089,6 +1102,12 @@ vfs_mountroot(void)
 			}
 			mp->mnt_devvp->v_specflags |= SI_MOUNTEDON;
 
+			/* N31: root volume mounted successfully. */
+			{
+				extern int gN31MountStage;
+
+				gN31MountStage = 40;
+			}
 			vfs_unbusy(mp);
 
 			mount_list_add(mp);
@@ -1173,6 +1192,12 @@ vfs_mountroot(void)
 #if CONFIG_MACF
 fail:
 #endif
+		/* N31: this fstype refused the root volume. */
+		{
+			extern int gN31MountErr;
+
+			gN31MountErr = error;
+		}
 		vfs_rootmountfailed(mp);
 		
 		if (error != EINVAL)
