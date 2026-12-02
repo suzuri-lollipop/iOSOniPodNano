@@ -198,7 +198,13 @@ class HFSPlusWriter:
         struct.pack_into(">Q", d, 88, size)
         for i, (s, c) in enumerate(e.get("extents", [])[:8]):
             struct.pack_into(">II", d, 104 + 8 * i, s, c)
-        struct.pack_into(">I", d, 96, (size + self.block - 1) // self.block)
+        # HFSPlusForkData: logicalSize @88, clumpSize @96, totalBlocks @100,
+        # extents @104.  Writing the block count to @96 (clumpSize) left
+        # totalBlocks=0; XNU clamps cf_size to totalBlocks*blockSize in
+        # hfs_catalog.c, so every file looked empty and execve(init) failed
+        # with ENOENT.  Apple's images use clumpSize=0.
+        struct.pack_into(">I", d, 96, 0)
+        struct.pack_into(">I", d, 100, (size + self.block - 1) // self.block)
         return bytes(d)
 
     def _thread_data(self, parent, name):
