@@ -352,7 +352,6 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	/* vols = volume block count: together with catStart this says WHICH
 	 * volume was mounted, so a partition-offset mistake is unmistakable. */
 	{
-		extern void delay(unsigned int);
 		static int  n31_vh_dumps = 0;
 
 		if (n31_vh_dumps++ < 2) {
@@ -377,7 +376,6 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 			       (unsigned)SWAP_BE32(vhp->catalogFile.totalBlocks),
 			       (unsigned)SWAP_BE32(vhp->nextAllocation),
 			       (unsigned)SWAP_BE32(vhp->freeBlocks));
-			delay(1000000);	/* N31: brief hold; the banner is the real readout */
 		}
 	}
 
