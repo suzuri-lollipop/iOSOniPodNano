@@ -36,8 +36,10 @@ echo "== Linking (ld64, armv6, iOS 4.0)"
 
 cp "$NANOCHAT/app/Info.plist" "$APP/Info.plist"
 plutil -convert binary1 "$APP/Info.plist"
+# Icons go in as Apple "CgBI" PNGs, the format of the stock app icons (what Xcode's
+# pngcrush produces). The source PNGs in app/ stay normal and editable.
 for icon in Icon.png Icon@2x.png; do
-    [ -f "$NANOCHAT/app/$icon" ] && cp "$NANOCHAT/app/$icon" "$APP/$icon"
+    [ -f "$NANOCHAT/app/$icon" ] && python3 "$NANOCHAT/tools/png_to_cgbi.py" "$NANOCHAT/app/$icon" "$APP/$icon"
 done
 printf 'APPL????' > "$APP/PkgInfo"
 

@@ -1343,35 +1343,50 @@ static int n31_clk_wr(uint32_t off, uint32_t val)
     return 1;
 }
 
-/* Raise S5L8740 Cortex-A5 CPU from stock handoff 342 MHz (684 MHz / 2) to
- * 684 MHz (684 MHz / 1, zero PLL re-lock) while preserving bus divider ratios
- * (/4, /4, /8 via CLKCON+0x04 = 0x00424642) and NAND/DRAM dividers at +0x1c.
- * Also enables Cortex-A5 3-stream L1 hardware data prefetcher (ACTLR[14:13]=11)
- * and logs MVFR0/MVFR1/CPACR. Skips automatically on NanoEmu. */
+static int n31_clk_set_plla(uint32_t pms)
+{
+    if (!n31_clk_wr(0x44u, REG32(gN31ClkBase + 0x44u) & ~0x10000u) ||
+        !n31_clk_wr(0x44u, REG32(gN31ClkBase + 0x44u) & ~1u) ||
+        !n31_clk_wr(0x20u, pms) ||
+        !n31_clk_wr(0x30u, 0x1c20u) ||
+        !n31_clk_wr(0x44u, REG32(gN31ClkBase + 0x44u) | 0x10001u))
+        return 0;
+    uint64_t t0 = n31_read_usec_raw();
+    while (n31_read_usec_raw() - t0 < 400ULL)
+        __asm__ volatile("nop");
+    t0 = n31_read_usec_raw();
+    while ((REG32(gN31ClkBase + 0x40u) & 1u) == 0u) {
+        if (n31_read_usec_raw() - t0 >= 2000ULL)
+            return 0;
+    }
+    return 1;
+}
+
+/* Configure S5L8740 CPU clock (default stock 342 MHz; opt-in n31_cpu_mhz=532|684). */
 static void n31_boost_cpu_clock(void)
 {
     if (!gN31ClkBase || !gN31TimerBase)
         return;
 
-    /* Enable Cortex-A5 L1 hardware data prefetcher (ACTLR[14:13]=11 -> 3 streams,
-     * plus bits [2:0] L1 prefetch/FW) and probe VFP/NEON capability registers. */
-    uint32_t actlr_before = 0, actlr_after = 0, cpacr = 0, mvfr0 = 0, mvfr1 = 0;
-    __asm__ volatile("mrc p15, 0, %0, c1, c0, 1" : "=r"(actlr_before));
-    actlr_after = actlr_before | 0x00006007u;
-    __asm__ volatile(
-        "mcr p15, 0, %0, c1, c0, 1\n"
-        "dsb sy\n"
-        "isb sy\n"
-        "mrc p15, 0, %0, c1, c0, 1\n"
-        : "+r"(actlr_after) :: "memory"
-    );
+    uint32_t actlr = 0, cpacr = 0, mvfr0 = 0, mvfr1 = 0;
+    __asm__ volatile("mrc p15, 0, %0, c1, c0, 1" : "=r"(actlr));
     __asm__ volatile("mrc p15, 0, %0, c1, c0, 2" : "=r"(cpacr));
     if ((cpacr & 0x00f00000u) == 0x00f00000u) {
         __asm__ volatile("mrc p10, 7, %0, c7, c0, 0" : "=r"(mvfr0));
         __asm__ volatile("mrc p10, 7, %0, c6, c0, 0" : "=r"(mvfr1));
     }
-    kprintf(KPRINTF_PREFIX "Cortex-A5 ACTLR 0x%08x -> 0x%08x CPACR=0x%08x MVFR0=0x%08x MVFR1=0x%08x\n",
-            actlr_before, actlr_after, cpacr, mvfr0, mvfr1);
+    kprintf(KPRINTF_PREFIX "Cortex-A5 ACTLR=0x%08x CPACR=0x%08x MVFR0=0x%08x MVFR1=0x%08x\n",
+            actlr, cpacr, mvfr0, mvfr1);
+
+    uint32_t target_mhz = 342u;
+    (void)PE_parse_boot_argn("n31_cpu_mhz", &target_mhz, sizeof(target_mhz));
+    if (target_mhz != 342u && target_mhz != 532u && target_mhz != 684u)
+        target_mhz = 342u;
+    if (target_mhz == 342u) {
+        gN31CpuMhz = 342u;
+        kprintf(KPRINTF_PREFIX "CPU clock at stock 342 MHz (pass n31_cpu_mhz=532|684 to overclock)\n");
+        return;
+    }
 
     uint32_t sys = REG32(gN31ClkBase + 0x00u);
     uint32_t div = REG32(gN31ClkBase + 0x04u);
@@ -1388,26 +1403,45 @@ static void n31_boost_cpu_clock(void)
     }
 
     uint32_t old1c = REG32(gN31ClkBase + 0x1cu);
-    int ok = 0;
-    /* Keep the locked 684 MHz PLL untouched; step bus dividers /2,/2,/4 -> /4,/4,/8
-     * before changing the CPU divider /2 -> /1 so bus rates stay unchanged. */
-    if (n31_clk_wr(0x04u, 0x00424642u)) {
-        if (n31_clk_wr(0x00u, sys & ~15u)) /* main PLL / 1 = 684 MHz */
-            ok = 1;
+    int ok = 0, pll_changed = 0;
+
+    if (target_mhz == 684u) {
+        /* Opt-in 684 MHz (PLL-A/1, zero PLL re-lock); step bus dividers first. */
+        if (n31_clk_wr(0x04u, 0x00424642u)) {
+            if (n31_clk_wr(0x00u, sys & ~15u))
+                ok = 1;
+        }
+    } else {
+        /* Opt-in 532 MHz: verify PLL-B is not blocked on audio/disp, park CLKCON+0x1c
+         * off PLL-A onto PLL-B/3, retune PLL-A to 532 MHz, and switch CPU to PLL-A/1. */
+        uint32_t c64 = REG32(gN31ClkBase + 0x64u);
+        if ((c64 & 0xffu) == 0x20u || ((c64 >> 8) & 0xffu) == 0x20u)
+            return;
+        if (((old1c >> 28) & 3u) == 1u) {
+            if (!n31_clk_wr(0x1cu, (old1c & ~0x3fff0000u) | 0x20020000u))
+                return;
+        }
+        if (n31_clk_wr(0x04u, 0x00424642u)) {              /* buses /4 /4 /8 (133/133/66.5 MHz) */
+            if (n31_clk_wr(0x00u, sys ^ 0x3000u)) {        /* parent PLL-A/2 -> PLL-B/2 */
+                pll_changed = 1;
+                if (n31_clk_set_plla(0x03000428u)) {       /* PLL-A = 532 MHz (P=6 M=133 S=0) */
+                    if (n31_clk_wr(0x00u, sys) && n31_clk_wr(0x00u, sys & ~15u))
+                        ok = 1;
+                }
+            }
+        }
     }
 
     if (ok) {
-        gN31CpuMhz = 684u;
+        gN31CpuMhz = target_mhz;
         int dvfs = 0;
         (void)PE_parse_boot_argn("n31_dvfs", &dvfs, sizeof(dvfs));
         gN31ClkSysBase = sys;
         gN31CurCpuHigh = 1u;
-        /* Keep steady 684 MHz by default to avoid runtime divider-switch glitches
-         * during active USB/MBX DMA. */
         gN31CpuBoostCapable = dvfs ? 1 : 0;
-        /* Keep CLKCON+0x1c[31:16] at the /6 NAND clock divider (0x10050000) and
-         * preserve CLKCON+0x1c[15:0] (DRAM divider). */
-        uint32_t nand_clk = 0x10050000u;
+        /* Set CLKCON+0x1c[31:16] NAND divider (PLL-A/5 = 106.4 MHz @ 532 MHz,
+         * PLL-A/6 = 114 MHz @ 684 MHz) while preserving DRAM divider [15:0]. */
+        uint32_t nand_clk = (target_mhz == 684u) ? 0x10050000u : 0x10040000u;
         uint32_t cur1c = REG32(gN31ClkBase + 0x1cu);
         (void)n31_clk_wr(0x1cu, (cur1c & ~0x3fff0000u) | nand_clk);
         kprintf(KPRINTF_PREFIX "CPU clock raised 342 -> %u MHz (pll=0x%08x div=0x%08x clk1c=0x%08x)\n",
@@ -1416,6 +1450,13 @@ static void n31_boost_cpu_clock(void)
         return;
     }
     /* Roll back to stock 342 MHz */
+    if (pll_changed) {
+        if ((REG32(gN31ClkBase + 0x00u) & 0x3000u) != 0x2000u) {
+            (void)n31_clk_wr(0x00u, sys);
+            (void)n31_clk_wr(0x00u, sys ^ 0x3000u);
+        }
+        (void)n31_clk_set_plla(0x03000558u);
+    }
     (void)n31_clk_wr(0x00u, sys);
     (void)n31_clk_wr(0x04u, 0x00404240u);
     (void)n31_clk_wr(0x1cu, old1c);
@@ -1601,10 +1642,18 @@ static void n31_prof_record_tick(const arm_saved_state_t *st)
     }
 }
 
+static volatile int gN31PoweroffMode = 0;
+
 void S5L8740_handle_interrupt(void *context)
 {
     uint32_t s0 = REG32(gN31Vic0Base + VIC_IRQSTATUS);
     uint32_t s1 = REG32(gN31Vic1Base + VIC_IRQSTATUS);
+
+    if (gN31PoweroffMode) {
+        if (s0 & (1u << N31_IRQ_TIMER))
+            REG32(gN31TimerBase + TMR_B_BASE + TMR_CON) |= 0x70000u;
+        return;
+    }
 
     if (s0 & (1u << N31_IRQ_TIMER)) {
         /* Ack Timer Channel B */
@@ -1837,7 +1886,25 @@ void S5L8740_framebuffer_init(void)
 
 extern void n31_pmu_poweroff_rails(void);
 extern int  n31_pmu_power_btn_down_raw(void);
+extern int  n31_pmu_power_btn_edge_raw(void);
 extern void n31_usb_soft_disconnect(void);
+
+static void n31_poweroff_sleep_ms(uint32_t ms, int use_wfi)
+{
+    if (gN31TimerBase) {
+        uint64_t t0 = n31_read_usec_raw();
+        uint64_t dur = (uint64_t)ms * 1000ULL;
+        while ((n31_read_usec_raw() - t0) < dur) {
+            if (use_wfi)
+                __asm__ volatile("dsb sy; wfi" ::: "memory");
+            else
+                __asm__ volatile("nop");
+        }
+    } else {
+        for (volatile uint32_t d = 0; d < ms * 25000u; d++)
+            __asm__ volatile("nop");
+    }
+}
 
 static void n31_clean_poweroff(void)
 {
@@ -1853,63 +1920,49 @@ static void n31_clean_poweroff(void)
         __asm__ volatile("dsb sy" ::: "memory");
         n31_lcd_present((uint32_t)PE_state.video.v_baseAddr);
     }
-    /* Power down backlight, accel, BT, and display rails BEFORE disabling clock/IRQs */
+    /* Power down backlight, accel, and BT rails BEFORE entering poweroff idle */
     n31_pmu_poweroff_rails();
     /* Soft-disconnect USB DWC2 pull-up so host macOS cleanly detaches */
     n31_usb_soft_disconnect();
-    clock_initialized = FALSE;
+
+    /* Enter Timer B IRQ-assisted WFI idle; poll Power to cold-reset back to nanoOS. */
     __asm__ volatile("cpsid aif" ::: "memory");
-    int real_hw = (gN31LcdBase && REG32(gN31LcdBase + 0x00u) != 0u) ? 1 : 0;
-    if (gN31ClkBase && gN31ClkSysBase) {
-        /* Drop CPU clock to /8 (~85 MHz) to minimize power while powered off */
-        (void)n31_clk_wr(0x00u, (gN31ClkSysBase & ~15u) | 7u);
-    }
-    /* Configure Timer B for low-power 100 ms WFI wakeups with all other VIC IRQs masked.
-     * On ARMv7 Cortex-A5, WFI wakes on any pending enabled VIC IRQ even with CPSR.I=1,
-     * keeping the CPU clock-gated 99.9% of the time (cool to the touch!) while polling Power. */
-    int use_wfi = (gN31Vic0Base && gN31Vic1Base && gN31TimerBase) ? 1 : 0;
+    gN31PoweroffMode = 1;
+    int use_wfi = (gN31Vic0Base && gN31Vic1Base && gN31TimerBase && clock_initialized) ? 1 : 0;
     if (use_wfi) {
         REG32(gN31Vic0Base + VIC_INTENCLEAR) = 0xffffffffu;
         REG32(gN31Vic1Base + VIC_INTENCLEAR) = 0xffffffffu;
-        REG32(gN31TimerBase + TMR_B_BASE + TMR_CMD) = 0u;
-        REG32(gN31TimerBase + TMR_B_BASE + TMR_PRE) = 255u;
-        REG32(gN31TimerBase + TMR_B_BASE + TMR_DATA0) = real_hw ? 4688u : 1172u; /* ~100 ms */
-        REG32(gN31TimerBase + TMR_B_BASE + TMR_CON) = 0x70000u | (1u << 12) | (1u << 6);
-        REG32(gN31TimerBase + TMR_B_BASE + TMR_CMD) = 3u;
+        REG32(gN31TimerBase + TMR_B_BASE + TMR_CON) |= 0x70000u;
         REG32(gN31Vic0Base + VIC_INTENABLE) = (1u << N31_IRQ_TIMER);
+        __asm__ volatile("dsb sy; cpsie i" ::: "memory");
     }
+
     /* Wait for Power button to be released first (in case held during slide-to-power-off) */
     for (uint32_t rel = 0; rel < 40u; rel++) {
         if (!n31_pmu_power_btn_down_raw())
             break;
-        if (use_wfi) {
-            __asm__ volatile("dsb sy; wfi" ::: "memory");
-            REG32(gN31TimerBase + TMR_B_BASE + TMR_CON) = 0x70000u | (1u << 12) | (1u << 6);
-        } else {
-            for (volatile uint32_t d = 0; d < 250000u; d++)
-                __asm__ volatile("nop");
-        }
+        n31_poweroff_sleep_ms(50u, use_wfi);
     }
-    /* Stay completely off (black screen, rails off, USB detached, CPU in WFI) until Power is
-     * pressed, then perform a clean cold watchdog reboot so pressing Power always turns Nano on. */
-    uint32_t held_ticks = 0;
+    (void)n31_pmu_power_btn_edge_raw(); /* clear any stale press edge from before release */
+
+    /* Stay off in WFI until Power is pressed, then trigger WDT reset to nanoOS. */
+    uint32_t held_polls = 0;
     for (;;) {
-        if (use_wfi) {
-            __asm__ volatile("dsb sy; wfi" ::: "memory");
-            REG32(gN31TimerBase + TMR_B_BASE + TMR_CON) = 0x70000u | (1u << 12) | (1u << 6);
-        } else {
-            for (volatile uint32_t d = 0; d < 350000u; d++)
-                __asm__ volatile("nop");
-        }
-        if (n31_pmu_power_btn_down_raw()) {
-            held_ticks++;
-            if (held_ticks >= 2u) {
-                if (gN31ClkBase && gN31ClkSysBase)
-                    (void)n31_clk_wr(0x00u, gN31ClkSysBase);
-                n31_wdt_reboot();
+        n31_poweroff_sleep_ms(50u, use_wfi);
+        int down = n31_pmu_power_btn_down_raw();
+        int edge = n31_pmu_power_btn_edge_raw();
+        if (down || edge) {
+            held_polls++;
+            if (held_polls >= 2u || (edge && down)) {
+                __asm__ volatile("cpsid aif" ::: "memory");
+                if (gN31WdtBase) {
+                    REG32(gN31WdtBase + 0x00u) = 0x00100000u;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                for (;;) __asm__ volatile("wfi");
             }
         } else {
-            held_ticks = 0;
+            held_polls = 0;
         }
     }
 }

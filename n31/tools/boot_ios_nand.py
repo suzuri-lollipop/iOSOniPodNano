@@ -422,9 +422,10 @@ def build_manifest(img_on_ipod: Path, out_manifest: Path, mount_root: Path | Non
         write_seq     = struct.unpack("<Q", n.read(0x08D0B3F0, 8))[0]
         stream_sbs = set()
         for si in range(3):
-            sb_val = struct.unpack("<I", n.read(0x08D0B3F8 + si * 0x40 + 0x18, 4))[0]
-            if sb_val < num_ftl_sublk:
-                stream_sbs.add(sb_val)
+            for ofs in (0x14, 0x18):
+                sb_val = struct.unpack("<I", n.read(0x08D0B3F8 + si * 0x40 + ofs, 4))[0]
+                if sb_val < num_ftl_sublk:
+                    stream_sbs.add(sb_val)
         sftl_sb_ptr = struct.unpack("<I", n.read(0x08D0BDCC, 4))[0]
         if (0x40 <= num_ftl_sublk <= die_blocks and
                 0x00040000 <= reported_lba <= 0x04000000 and
@@ -439,7 +440,7 @@ def build_manifest(img_on_ipod: Path, out_manifest: Path, mount_root: Path | Non
                 type_hist[stype] = type_hist.get(stype, 0) + 1
                 if (sb >= 4 and stype in (1, 2, 9) and live_cnt == 0 and
                         sb not in stream_sbs and sb < die_blocks and bm_all_good(sb)):
-                    needs_erase = 0 if stype == 1 else 1
+                    needs_erase = 1
                     cands.append((needs_erase, erases, sb))
             cands.sort()
             # Always keep RETAIL_RESERVE_FREE_SB (8) free superblocks untouched for RetailOS!
@@ -568,7 +569,7 @@ def main():
     ap.add_argument("--primary-bgra", dest="primary_565", action="store_false",
                     help="Fallback to 32-bpp BGRA primary scanout surface")
     ap.add_argument("--rw-mode", choices=["off", "test", "on"], default="on",
-                    help="Persistent sFTL NAND writes: off (RO+COW), test (non-destructive pad-page self-test), on (live persistent RW)")
+                    help="Persistent sFTL NAND writes: off (RO+COW), test (non-destructive pad-page self-test), on (live persistent RW, default)")
     ap.add_argument("--verbose", action="store_true", help="Show verbose boot log instead of Apple logo")
     ap.add_argument("--manifest-v2", action="store_true", help="Force version 2 dynamic-geometry manifest even on legacy 1088-block NAND")
     ap.add_argument("--manifest", type=Path, default=None)

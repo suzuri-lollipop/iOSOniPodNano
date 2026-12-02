@@ -5422,6 +5422,11 @@ bool IOPMrootDomain::batteryPublished(
 
 bool IOPMrootDomain::checkSystemCanSleep( IOOptionBits options )
 {
+#if defined(BOARD_CONFIG_S5L8740_N31)
+    /* Keep N31 in full wake; sleep uses WFI and display/backlight gating. */
+    (void)options;
+    return false;
+#endif
     int err = 0;
 
     // Conditions that prevent idle and demand system sleep.

@@ -19,6 +19,13 @@ rm -rf "$MNT/Applications/NanoChat.app"
 ditto --noqtn "$APP" "$MNT/Applications/NanoChat.app"
 chmod -R u+rwX,go+rX "$MNT/Applications/NanoChat.app"
 python3 "$NANOCHAT/tools/add_to_install_cache.py" "$MNT" "/Applications/NanoChat.app"
+# Icons: an app added offline is missing from the LaunchServices database, and SpringBoard
+# then shows it as a blank tile. Remove the database (and SpringBoard's icon cache); iOS
+# rebuilds both on the next boot with every app registered.
+CACHES="$MNT/private/var/mobile/Library/Caches"
+rm -f "$CACHES"/com.apple.LaunchServices-*.csstore
+[ -d "$CACHES/com.apple.IconsCache" ] && find "$CACHES/com.apple.IconsCache" -mindepth 1 -delete
+echo "  [icons] reset LaunchServices database and icon cache (rebuilt on next boot)"
 img_finish
 
 echo "Done. NanoChat is in the emulator image. Next: ./set_key_emu.sh and ./run_emu.sh"

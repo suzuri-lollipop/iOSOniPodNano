@@ -486,8 +486,8 @@ void IOHIDEventService::tick(OSObject *owner,IOTimerEventSource *source)
    if (nextMs > 200U) nextMs = 200U;
   }
  } else if (!disp_on) {
-  /* Screen OFF/locked: pause SPI2 touch polling; keep 80 ms PMU/remote button check */
-  nextMs = 80U;
+  /* Screen OFF/locked: pause SPI2 touch polling; keep crisp 20 ms PMU/remote button check */
+  nextMs = 20U;
  } else if (service && service->previousDown) {
   nextMs = 5U; /* 200 Hz buttery drag/scroll while touching */
  } else {

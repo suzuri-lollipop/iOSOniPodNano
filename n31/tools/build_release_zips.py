@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Build FAT32 max single-file iOS 1-10 rootfs images + XNU kernel bundle and zip each pair.
+"""Build FAT32 max single-file iOS 1-10 rootfs images (zipped per OS) + standalone XNU kernel.
 
 For every supported iOS release (1, 2, 3, 4, 4.3.5, 5, 6, 7, 8, 9, 10):
-  1. Builds the N31 XNU kernel bundle (`build/xnu_ios.bin`) and userspace tools once.
+  1. Builds the unified N31 XNU kernel bundle (`xnu_ios.bin`) once as a standalone file.
   2. Extracts `build/MBXGLEngine` from iOS 4.2.1 if any iOS 4.3.5-10 release is requested.
   3. Builds each release's HFSX rootfs image at the maximum single-file size allowed on a
      FAT32 volume (`4095 MiB` = 4,293,918,720 bytes, 1 MiB / 4 KiB aligned and strictly
      below the 2^32 - 1 = 4,294,967,295-byte FAT32 file size ceiling).
-  4. Packages `iOS/<iOS <ver>.img>` together with `iOS/xnu_ios.bin` into a ZIP64 deflate
-     archive `<out-dir>/iOS_<ver>.zip` and records SHA-256 checksums in `SHA256SUMS.txt`.
+  4. Packages ONLY the OS image (`iOS <ver>.img`) into a ZIP64 deflate archive
+     `<out-dir>/iOS_<ver>.zip` (leaving `xnu_ios.bin` as a separate standalone file so
+     kernel updates do not require re-uploading all OS archives), and records SHA-256
+     checksums in `SHA256SUMS.txt`.
 
 Usage:
   python3 n31/tools/build_release_zips.py
@@ -140,11 +142,10 @@ def _verify_hfs_image(img_path: Path, expected_mb: int, allow_over_fat32: bool) 
     )
 
 
-def _zip_img_and_kernel(
+def _zip_img_only(
     img_path: Path,
-    kernel_path: Path,
     zip_path: Path,
-    prefix_dir: str = "iOS",
+    prefix_dir: str = "",
     compress_level: int = 6,
 ) -> None:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,11 +155,10 @@ def _zip_img_and_kernel(
 
     prefix = prefix_dir.strip("/")
     img_arc = f"{prefix}/{img_path.name}" if prefix else img_path.name
-    kern_arc = f"{prefix}/{kernel_path.name}" if prefix else kernel_path.name
 
     t0 = time.monotonic()
     print(
-        f"  [zip] Packaging {img_arc} + {kern_arc} -> {zip_path.name} (ZIP64, deflate level {compress_level})...",
+        f"  [zip] Packaging {img_arc} -> {zip_path.name} (ZIP64, deflate level {compress_level})...",
         flush=True,
     )
     with zipfile.ZipFile(
@@ -168,22 +168,19 @@ def _zip_img_and_kernel(
         compresslevel=compress_level,
         allowZip64=True,
     ) as zf:
-        zf.write(kernel_path, arcname=kern_arc)
         zf.write(img_path, arcname=img_arc)
 
-    # Verify archive structure and entry sizes match source files
+    # Verify archive structure and entry size match source image
     with zipfile.ZipFile(tmp_zip, mode="r") as zf:
         infos = {zi.filename: zi for zi in zf.infolist()}
-        if img_arc not in infos or kern_arc not in infos:
-            raise RuntimeError(f"Zip {tmp_zip} missing expected entries: {list(infos)}")
+        if list(infos.keys()) != [img_arc]:
+            raise RuntimeError(f"Zip {tmp_zip} unexpected entries: {list(infos)}")
         if infos[img_arc].file_size != img_path.stat().st_size:
             raise RuntimeError(f"Zip entry size mismatch for {img_arc}")
-        if infos[kern_arc].file_size != kernel_path.stat().st_size:
-            raise RuntimeError(f"Zip entry size mismatch for {kern_arc}")
 
     os.replace(tmp_zip, zip_path)
     dt = time.monotonic() - t0
-    raw_mb = (img_path.stat().st_size + kernel_path.stat().st_size) / 1048576.0
+    raw_mb = img_path.stat().st_size / 1048576.0
     zip_mb = zip_path.stat().st_size / 1048576.0
     ratio = (100.0 * zip_mb / raw_mb) if raw_mb > 0 else 0.0
     print(
@@ -230,8 +227,8 @@ def main() -> None:
     )
     ap.add_argument(
         "--prefix-dir",
-        default="iOS",
-        help="Folder prefix inside each zip (default: 'iOS' -> iOS/iOS <ver>.img + iOS/xnu_ios.bin; pass '' for flat)",
+        default="",
+        help="Optional folder prefix inside each zip (default: '' -> flat 'iOS <ver>.img'; kernel is separate)",
     )
     ap.add_argument(
         "--compress-level",
@@ -346,9 +343,8 @@ def main() -> None:
         _run(cmd, env=env)
 
         _verify_hfs_image(img_path, args.size_mb, args.allow_over_fat32)
-        _zip_img_and_kernel(
+        _zip_img_only(
             img_path=img_path,
-            kernel_path=out_kernel,
             zip_path=zip_path,
             prefix_dir=args.prefix_dir,
             compress_level=args.compress_level,

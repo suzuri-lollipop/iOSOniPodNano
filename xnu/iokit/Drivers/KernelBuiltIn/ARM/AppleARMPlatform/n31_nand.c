@@ -58,7 +58,7 @@ extern volatile uint32_t gN31LastUsbTick;
 #define FMC_STAT_XFER_BOTH      0x00100008u
 #define FMC_RUN_TM              0x20010000u
 #define FMC_TM_READ_DMA         0x21010800u
-#define FMC_TM_WRITE            0x01011800u
+#define FMC_TM_WRITE            0x01033800u
 #define FMC_TM_STATUS           0x21011800u
 #define FMC_SLOW_TM             0x000ff000u
 #define FMC_CS_PROBE            0x20010001u
@@ -1077,7 +1077,7 @@ static int lookup_extent(uint32_t img_lba4k, uint32_t *out_vpn, uint32_t *out_ft
 
 /* --- Persistent FTL Write State & PPN Write/Erase --- */
 
-static uint32_t gRwMode = 1u;          /* boot-arg n31_nand_rw: 0=RO, 1=RW, 2=self-test+RO */
+static uint32_t gRwMode = 1u;          /* boot-arg n31_nand_rw: 0=RO+COW, 1=RW (default), 2=self-test+RO */
 static int      gRwEnabled = 0;        /* 1 when N31W pool active & live writes enabled */
 static struct n31_nand_free_band gWPoolBands[N31_NAND_WPOOL_MAX_SB];
 static uint32_t gWPoolCount = 0;
@@ -1207,19 +1207,26 @@ static int fmc_ppn_erase_band(uint32_t band, uint8_t good_bm)
         return -1;
     }
 
-    /* Pre-erase guard: read slot 0 of band and abort if it holds reserved metadata (0x1f) */
-    uint32_t chk_meta[4][4];
-    bzero(chk_meta, sizeof(chk_meta));
-    gPCache[0].valid_mask = 0;
-    if (fmc_read_dma(gGeom.ce_map[0], (band << gGeom.page_bits), chk_meta, gPCache[0].data) == 0) {
-        uint8_t pt = (uint8_t)(chk_meta[0][0] & 0xffu);
-        if (pt == N31_META_TYPE_CXT) {
-            IOLog("N31Nand: abort erase — band=%u holds reserved metadata (type=0x1f)\n", band);
-            return -1;
+    /* Pre-erase guard: read page 0 across ALL active banks and abort if any holds reserved metadata (0x1f) */
+    uint32_t die_shift = gGeom.page_bits + gGeom.block_bits;
+    for (unsigned ci = 0; ci < gGeom.num_ces; ci++) {
+        unsigned ce = gGeom.ce_map[ci];
+        for (unsigned die = 0; die < gGeom.dies_per_ce; die++) {
+            uint32_t chk_meta[4][4];
+            bzero(chk_meta, sizeof(chk_meta));
+            gPCache[0].valid_mask = 0;
+            uint32_t row0 = (die << die_shift) | (band << gGeom.page_bits);
+            if (fmc_read_dma(ce, row0, chk_meta, gPCache[0].data) == 0) {
+                uint8_t pt = (uint8_t)(chk_meta[0][0] & 0xffu);
+                if (pt == N31_META_TYPE_CXT) {
+                    IOLog("N31Nand: abort erase — band=%u ce=%u die=%u holds reserved metadata (type=0x1f)\n",
+                          band, ce, die);
+                    return -1;
+                }
+            }
         }
     }
 
-    uint32_t die_shift = gGeom.page_bits + gGeom.block_bits;
     int err = 0;
     /* Erase in batches of at most 4 dies per CE so controller erase queue depth is respected */
     for (unsigned die_base = 0; die_base < gGeom.dies_per_ce && err == 0; die_base += 4u) {
@@ -1228,6 +1235,10 @@ static int fmc_ppn_erase_band(uint32_t band, uint8_t good_bm)
 
         for (unsigned ci = 0; ci < gGeom.num_ces; ci++) {
             unsigned ce = gGeom.ce_map[ci];
+            uint8_t pre_st = 0;
+            int wr = fmc_ppn_wait_ctrl(ce, PPN_CTRL_IDLE_MASK, &pre_st);
+            if (wr != 0)
+                IOLog("N31Nand: pre-erase dirty ce=%u rc=%d st=0x%02x (cleared)\n", ce, wr, pre_st);
             for (unsigned k = 0; k < batch; k++) {
                 uint32_t row = ((die_base + k) << die_shift) | (band << gGeom.page_bits);
                 fmc_sel(ce, FMC_TM_WRITE);
@@ -1502,15 +1513,29 @@ static inline uint32_t nand_band_slots(void)
     return gGeom.vblk_pages * gGeom.sects_per_page;
 }
 
-static inline uint32_t nand_idx_slots_for(uint32_t entries)
+static inline uint32_t nand_max_index_pages(void)
+{
+    uint32_t max_bytes = nand_band_slots() * (uint32_t)sizeof(struct n31_ftl_run_entry);
+    uint32_t pages = ((max_bytes + gGeom.page_bytes - 1u) / gGeom.page_bytes) + 1u;
+    uint32_t max_7bit_pages = 127u / gGeom.sects_per_page;
+    if (pages > max_7bit_pages)
+        pages = max_7bit_pages;
+    if (pages < 1u)
+        pages = 1u;
+    return pages;
+}
+
+static inline uint32_t nand_idx_pages_for(uint32_t entries)
 {
     uint32_t bytes = (entries + 1u) * (uint32_t)sizeof(struct n31_ftl_run_entry);
     uint32_t pages = (bytes + gGeom.page_bytes - 1u) / gGeom.page_bytes;
     if (pages < 1u) pages = 1u;
-    /* Round up to full multi-bank stripe */
-    uint32_t sp = gGeom.stripe_pages;
-    pages = ((pages + sp - 1u) / sp) * sp;
-    return pages * gGeom.sects_per_page;
+    return pages;
+}
+
+static inline uint32_t nand_idx_slots_for(uint32_t entries)
+{
+    return nand_idx_pages_for(entries) * gGeom.sects_per_page;
 }
 
 static void nand_idx_record(uint32_t ftl_lba, uint64_t seq)
@@ -1557,14 +1582,14 @@ static int nand_wr_ensure_band(void)
     while (gCurBandIdx < gWPoolCount) {
         struct n31_nand_free_band *fb = &gWPoolBands[gCurBandIdx];
         if (gCurSlotOfs == 0u) {
-            if (fb->needs_erase) {
-                if (fmc_ppn_erase_band(fb->band, fb->good_bm) != 0) {
-                    IOLog("N31Nand: erase failed band=%u, advancing pool\n", fb->band);
-                    gCurBandIdx++;
-                    continue;
-                }
-                fb->needs_erase = 0;
+            /* Always erase every free band before first write (never trust stale
+             * pre-erased markers across uncheckpointed resets). */
+            if (fmc_ppn_erase_band(fb->band, fb->good_bm) != 0) {
+                IOLog("N31Nand: erase failed band=%u, advancing pool\n", fb->band);
+                gCurBandIdx++;
+                continue;
             }
+            fb->needs_erase = 0;
             gBandMinSeq     = gCurWriteSeq;
             gBandIndexCount = 0;
         }
@@ -1573,14 +1598,22 @@ static int nand_wr_ensure_band(void)
     return -1;
 }
 
-/* Close current erase band by padding remaining slots and writing the closing index pages */
+/* Close current erase band by padding remaining slots and writing the closing index pages. */
 static int nand_wr_close_band(void)
 {
     if (gCurBandIdx >= gWPoolCount || gCurSlotOfs == 0u)
         return 0;
     uint32_t band = gWPoolBands[gCurBandIdx].band;
     uint32_t slots_total = nand_band_slots();
-    uint32_t idx_slots = nand_idx_slots_for(gBandIndexCount + 1u);
+    uint32_t sects = gGeom.sects_per_page;
+    uint32_t pbytes = gGeom.page_bytes;
+    uint32_t svbas = gGeom.stripe_vbas;
+
+    uint32_t idx_pages = nand_idx_pages_for(gBandIndexCount + 1u);
+    uint32_t max_idx_pages = nand_max_index_pages();
+    if (idx_pages > max_idx_pages)
+        idx_pages = max_idx_pages;
+    uint32_t idx_slots = idx_pages * sects;
     if (gCurSlotOfs + idx_slots > slots_total) {
         gCurBandIdx++;
         gCurSlotOfs = 0;
@@ -1589,91 +1622,79 @@ static int nand_wr_close_band(void)
     }
 
     uint32_t data_end = slots_total - idx_slots;
+    uint32_t pad_slots = data_end - gCurSlotOfs;
     uint32_t band_vpn_base = band * slots_total;
-    uint32_t sects = gGeom.sects_per_page;
-    uint32_t pbytes = gGeom.page_bytes;
-    uint32_t spages = gGeom.stripe_pages;
-    uint32_t svbas = gGeom.stripe_vbas;
 
-    /* 1. Pad remaining slots up to data_end (up to one full stripe per call) */
-    while (gCurSlotOfs < data_end) {
-        uint32_t n_slots = data_end - gCurSlotOfs;
+    /* Finalize run table in RAM before programming the closing stripes */
+    for (uint32_t v = 0; v < pad_slots; v++)
+        nand_idx_record(N31_LBA_PAD_SENTINEL, gCurWriteSeq + v);
+    if (gBandIndex && gBandIndexCount < gBandIndexCap)
+        bzero(&gBandIndex[gBandIndexCount], sizeof(*gBandIndex));
+
+    uint32_t idx_bytes = (gBandIndexCount + 1u) * (uint32_t)sizeof(struct n31_ftl_run_entry);
+    if (idx_bytes > idx_pages * pbytes) {
+        uint32_t max_entries = (idx_pages * pbytes) / (uint32_t)sizeof(struct n31_ftl_run_entry);
+        if (max_entries > 0u && gBandIndex) {
+            gBandIndexCount = max_entries - 1u;
+            bzero(&gBandIndex[gBandIndexCount], sizeof(*gBandIndex));
+            idx_bytes = max_entries * (uint32_t)sizeof(struct n31_ftl_run_entry);
+        }
+    }
+
+    uint64_t pad_seq_base = gCurWriteSeq;
+    uint32_t max_delta = (uint32_t)((pad_seq_base + pad_slots + 1ULL) - gBandMinSeq);
+
+    /* Program remaining pad and closing index stripes */
+    uint32_t slot = gCurSlotOfs;
+    while (slot < slots_total) {
+        uint32_t n_slots = slots_total - slot;
         if (n_slots > svbas) n_slots = svbas;
         uint32_t n_pages = n_slots / sects;
         bzero(gWrBufVirt, n_pages * pbytes);
+
         struct ppn_prog_desc desc[NAND_STRIPE_MAX_PAGES];
         int last_idx[2] = { -1, -1 };
         for (uint32_t p = 0; p < n_pages; p++) {
+            uint32_t page_slot = slot + p * sects;
             unsigned ce = 0, sect = 0;
             uint32_t row = 0;
-            if (vpn_to_phys(band_vpn_base + gCurSlotOfs + p * sects, &ce, &row, &sect) != 0)
+            if (vpn_to_phys(band_vpn_base + page_slot, &ce, &row, &sect) != 0)
                 return -1;
             desc[p].ce = ce;
             desc[p].row = row;
             desc[p].is_last_ce = 0;
             desc[p].data_virt = gWrBufVirt + p * pbytes;
             desc[p].data_phys = gWrBufPhys + p * pbytes;
-            for (unsigned s = 0; s < sects; s++) {
-                uint64_t w = gCurWriteSeq + p * sects + s;
-                fill_meta_data(desc[p].meta[s], N31_LBA_PAD_SENTINEL, w);
+            if (page_slot < data_end) {
+                uint64_t base_seq = pad_seq_base + (uint64_t)(page_slot - gCurSlotOfs);
+                for (unsigned s = 0; s < sects; s++)
+                    fill_meta_data(desc[p].meta[s], N31_LBA_PAD_SENTINEL, base_seq + s);
+            } else {
+                uint32_t idx_p = (page_slot - data_end) / sects;
+                uint32_t src_off = idx_p * pbytes;
+                if (gBandIndex && src_off < idx_bytes) {
+                    uint32_t take = idx_bytes - src_off;
+                    if (take > pbytes) take = pbytes;
+                    memcpy(gWrBufVirt + p * pbytes, ((const uint8_t *)gBandIndex) + src_off, take);
+                }
+                for (unsigned s = 0; s < sects; s++)
+                    fill_meta_index(desc[p].meta[s], idx_slots, gBandMinSeq, max_delta);
             }
             last_idx[ce_to_slot(ce)] = (int)p;
         }
         if (last_idx[0] >= 0) desc[last_idx[0]].is_last_ce = 1;
         if (last_idx[1] >= 0) desc[last_idx[1]].is_last_ce = 1;
-        if (fmc_ppn_program_pages(desc, n_pages) != 0)
+        if (fmc_ppn_program_pages(desc, n_pages) != 0) {
+            gCurWriteSeq = pad_seq_base + pad_slots + idx_slots + 16ULL;
             return -1;
-        for (uint32_t v = 0; v < n_slots; v++)
-            nand_idx_record(N31_LBA_PAD_SENTINEL, gCurWriteSeq + v);
-        gCurSlotOfs += n_slots;
-        gCurWriteSeq += n_slots;
+        }
+        slot += n_slots;
     }
 
-    /* 2. Null-terminate index and write closing pages at [data_end .. slots_total-1] */
-    if (gBandIndex && gBandIndexCount < gBandIndexCap) {
-        bzero(&gBandIndex[gBandIndexCount], sizeof(*gBandIndex));
-    }
-    uint32_t max_delta = (uint32_t)((gCurWriteSeq + 1ULL) - gBandMinSeq);
-    uint32_t idx_pages = idx_slots / sects;
-    uint32_t idx_bytes = (gBandIndexCount + 1u) * (uint32_t)sizeof(struct n31_ftl_run_entry);
-    uint32_t copied = 0;
-    while (copied < idx_pages) {
-        uint32_t chunk = idx_pages - copied;
-        if (chunk > spages) chunk = spages;
-        bzero(gWrBufVirt, chunk * pbytes);
-        uint32_t src_off = copied * pbytes;
-        if (gBandIndex && src_off < idx_bytes) {
-            uint32_t take = idx_bytes - src_off;
-            if (take > chunk * pbytes) take = chunk * pbytes;
-            memcpy(gWrBufVirt, ((const uint8_t *)gBandIndex) + src_off, take);
-        }
-        struct ppn_prog_desc desc[NAND_STRIPE_MAX_PAGES];
-        int last_idx[2] = { -1, -1 };
-        for (uint32_t p = 0; p < chunk; p++) {
-            unsigned ce = 0, sect = 0;
-            uint32_t row = 0;
-            if (vpn_to_phys(band_vpn_base + data_end + (copied + p) * sects, &ce, &row, &sect) != 0)
-                return -1;
-            desc[p].ce = ce;
-            desc[p].row = row;
-            desc[p].is_last_ce = 0;
-            desc[p].data_virt = gWrBufVirt + p * pbytes;
-            desc[p].data_phys = gWrBufPhys + p * pbytes;
-            for (unsigned s = 0; s < sects; s++)
-                fill_meta_index(desc[p].meta[s], idx_slots, gBandMinSeq, max_delta);
-            last_idx[ce_to_slot(ce)] = (int)p;
-        }
-        if (last_idx[0] >= 0) desc[last_idx[0]].is_last_ce = 1;
-        if (last_idx[1] >= 0) desc[last_idx[1]].is_last_ce = 1;
-        if (fmc_ppn_program_pages(desc, chunk) != 0)
-            return -1;
-        copied += chunk;
-    }
-
-    gCurWriteSeq += idx_slots + 1ULL;
+    gCurWriteSeq = pad_seq_base + pad_slots + idx_slots + 1ULL;
     gNandClosedBands++;
-    IOLog("N31Nand: closed band %u index (%u runs, %u slots, seq=0x%llx)\n",
-          band, gBandIndexCount, idx_slots, (unsigned long long)gCurWriteSeq);
+    IOLog("N31Nand: closed band %u index (%u runs, %u pages / %u slots, seq=0x%llx)\n",
+          band, gBandIndexCount, idx_pages, idx_slots, (unsigned long long)gCurWriteSeq);
     gCurBandIdx++;
     gCurSlotOfs = 0;
     gBandIndexCount = 0;
@@ -1701,13 +1722,15 @@ static int nand_wr_flush_stripe(void)
     }
 
     /* Ensure active band has enough room for this stripe plus its closing index
-     * (and never exceed gBandIndexCap or 7-bit idx_slots metadata limit). */
+     * (and never exceed gBandIndexCap, firmware index page cap, or 7-bit idx_slots limit). */
     uint32_t slots_total = nand_band_slots();
+    uint32_t max_idx_slots = nand_max_index_pages() * sects;
+    if (max_idx_slots > 127u) max_idx_slots = 127u;
     uint32_t need_idx = nand_idx_slots_for(gBandIndexCount + n_slots + 2u);
     if (gCurSlotOfs > 0u &&
         (gCurSlotOfs + n_slots + need_idx > slots_total ||
          gBandIndexCount + n_slots + 2u >= gBandIndexCap ||
-         need_idx > 127u)) {
+         need_idx > max_idx_slots)) {
         uint8_t *saved = (uint8_t *)IOMalloc(sbytes);
         if (!saved)
             return -1;
@@ -1767,7 +1790,7 @@ static int nand_wr_flush_stripe(void)
             uint32_t next_idx = nand_idx_slots_for(gBandIndexCount + n_slots + 2u);
             if (gCurSlotOfs + n_slots + next_idx > slots_total ||
                 gBandIndexCount + n_slots + 2u >= gBandIndexCap ||
-                next_idx > 127u) {
+                next_idx > max_idx_slots) {
                 if (nand_wr_close_band() != 0) {
                     IOLog("N31Nand: proactive band close failed, advancing pool\n");
                     gCurBandIdx++;
@@ -1779,6 +1802,8 @@ static int nand_wr_flush_stripe(void)
         }
         IOLog("N31Nand: program failed on band=%u slot=%u, advancing pool and retrying\n",
               band, gCurSlotOfs);
+        /* Advance sequence past partially programmed stripe so no two bands share a seq! */
+        gCurWriteSeq += n_slots + 16ULL;
         gCurBandIdx++;
         gCurSlotOfs = 0;
         gBandIndexCount = 0;
@@ -1803,7 +1828,7 @@ static void nand_wr_selftest(void)
           band, fb.needs_erase, fb.good_bm);
 
     uint32_t te0 = USEC;
-    if (fb.needs_erase) {
+    {
         int erc = fmc_ppn_erase_band(band, fb.good_bm);
         if (erc != 0) {
             IOLog("N31Nand: RW self-test fail pre-erase band=%u rc=%d\n", band, erc);
@@ -1905,6 +1930,18 @@ int n31_nand_blk_flush(void)
     if (!gNandReady || !gRwEnabled || gStripeCount == 0u)
         return 0;
     return nand_wr_flush_stripe();
+}
+
+int n31_nand_blk_close_active(void)
+{
+    if (!gNandReady || !gRwEnabled)
+        return 0;
+    int rc = 0;
+    if (gStripeCount > 0u)
+        rc = nand_wr_flush_stripe();
+    if (rc == 0 && gCurSlotOfs > 0u)
+        rc = nand_wr_close_band();
+    return rc;
 }
 
 int n31_nand_blk_flush_if_idle(uint32_t idle_ticks)
@@ -2101,7 +2138,8 @@ int n31_nand_blk_init(uint64_t *out_sectors)
             (gGeom.page_bits + gGeom.block_bits + gGeom.die_bits) > 30u ||
             (gGeom.sects_per_page != 1u && gGeom.sects_per_page != 2u && gGeom.sects_per_page != 4u) ||
             (gGeom.row_addr_bytes != 3u && gGeom.row_addr_bytes != 4u) ||
-            gGeom.full_addr_bytes != 4u + gGeom.row_addr_bytes ||
+            (gGeom.full_addr_bytes != 7u && gGeom.full_addr_bytes != 8u) ||
+            gGeom.full_addr_bytes < gGeom.row_addr_bytes + 3u ||
             gGeom.vblk_pages != gGeom.num_banks * gGeom.pages_per_block) {
             IOLog("N31Nand: invalid v2 geometry blks=%u bnks=%u ces=%u spp=%u bits=%u/%u/%u addr=%u/%u\n",
                   gGeom.die_blocks, gGeom.num_banks, gGeom.num_ces, gGeom.sects_per_page,
@@ -2147,7 +2185,7 @@ int n31_nand_blk_init(uint64_t *out_sectors)
     /* Parse optional trailing N31W free erase band pool */
     gWPoolCount = 0;
     gRwEnabled = 0;
-    uint32_t rw_arg = 1u;
+    uint32_t rw_arg = 0u;
     if (PE_parse_boot_argn("n31_nand_rw", &rw_arg, sizeof(rw_arg)))
         gRwMode = rw_arg;
     uint32_t wp_off = ext_off + ext_bytes;
@@ -2249,8 +2287,9 @@ int n31_nand_blk_init(uint64_t *out_sectors)
             gGeom.row_addr_bytes  = 4u;
             gGeom.full_addr_bytes = 8u;
         } else {
-            gGeom.row_addr_bytes  = ((gGeom.page_bits + gGeom.block_bits + gGeom.die_bits) >= 24u) ? 4u : 3u;
-            gGeom.full_addr_bytes = 4u + gGeom.row_addr_bytes;
+            /* PPN 1.0 full address is always 7 bytes; row address includes 2 mode bits */
+            gGeom.row_addr_bytes  = ((gGeom.page_bits + gGeom.block_bits + gGeom.die_bits + 2u) > 24u) ? 4u : 3u;
+            gGeom.full_addr_bytes = 7u;
         }
         IOLog("N31Nand: PPN proto=0x%06x addr=%u/%uB\n",
               gGeom.proto_ver, gGeom.row_addr_bytes, gGeom.full_addr_bytes);
@@ -2345,8 +2384,9 @@ int n31_nand_blk_init(uint64_t *out_sectors)
         }
     }
 
-    /* 7. Activate persistent FTL writes (or run non-destructive self-test) */
+    /* 7. Activate persistent FTL writes (default ON on PPN 1.5+) or run non-destructive self-test */
     if (gReadMode == 4u && gWPoolCount > 0u && gWrBufVirt && gPrepVirt &&
+        ppn_ver_is_15_plus(gGeom.proto_ver) &&
         gGeom.num_ces <= 2u && gGeom.stripe_pages <= NAND_STRIPE_MAX_PAGES &&
         gGeom.stripe_vbas <= NAND_STRIPE_MAX_VBAS &&
         gGeom.stripe_pages * gGeom.page_bytes <= gWrBufSize) {
@@ -2365,10 +2405,12 @@ int n31_nand_blk_init(uint64_t *out_sectors)
                 gStripeCount = 0;
                 gRwEnabled = 1;
                 uint32_t pool_mb = (uint32_t)(((uint64_t)gWPoolCount * nand_band_slots() * 4ULL) / 1024ULL);
-                IOLog("N31Nand: persistent RW enabled (%u free bands = %u MiB, %uKiB stripes)\n",
-                      gWPoolCount, pool_mb, (gGeom.stripe_vbas * 4u));
+                IOLog("N31Nand: persistent RW enabled (%u free bands = %u MiB, %uKiB stripes, max_idx_pg=%u)\n",
+                      gWPoolCount, pool_mb, (gGeom.stripe_vbas * 4u), nand_max_index_pages());
             }
         }
+    } else if (gRwMode == 1u && !ppn_ver_is_15_plus(gGeom.proto_ver)) {
+        IOLog("N31Nand: persistent RW blocked on PPN 1.0 (proto=0x%06x); using safe RO+COW\n", gGeom.proto_ver);
     }
     if (!gRwEnabled) {
         IOLog("N31Nand: read-only mode (volatile RAM COW overlay active)\n");

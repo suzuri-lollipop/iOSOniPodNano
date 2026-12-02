@@ -334,6 +334,15 @@ def main():
             dst_base = ios_dir / args.dst_name
             parts = _plan_parts(dst_base, total, fs_type)
 
+        # Copy /iOS/xnu_ios.bin BEFORE the wave loop so the checkpoint_reboot(s) commit it
+        # cleanly into RetailOS's FTL (never leaving an unflushed tail before takeover).
+        ksrc = BUILD / "xnu_ios.bin"
+        if not args.no_kernel and ksrc.is_file():
+            kdst = mount / "iOS" / "xnu_ios.bin"
+            if not kdst.is_file() or kdst.stat().st_size != ksrc.stat().st_size or kdst.read_bytes() != ksrc.read_bytes():
+                shutil.copy2(ksrc, kdst)
+                print(f"[kernel] Updated {kdst} ({ksrc.stat().st_size} B)", flush=True)
+
         wave = 0
         for part_idx, (part_path, src_base_off, part_len) in enumerate(parts):
             pos = 0
@@ -377,14 +386,6 @@ def main():
         flush_file = mount / ".n31_ftl_flush"
         if flush_file.is_file():
             flush_file.unlink()
-
-        # Keep /iOS/xnu_ios.bin up to date alongside deployed images
-        ksrc = BUILD / "xnu_ios.bin"
-        if not args.no_kernel and ksrc.is_file():
-            kdst = mount / "iOS" / "xnu_ios.bin"
-            if not kdst.is_file() or kdst.stat().st_size != ksrc.stat().st_size or kdst.read_bytes() != ksrc.read_bytes():
-                shutil.copy2(ksrc, kdst)
-                print(f"[kernel] Updated {kdst} ({ksrc.stat().st_size} B)", flush=True)
 
         if not args.skip_verify:
             final_parts = [mount / "iOS" / p.name for p, _, _ in parts]

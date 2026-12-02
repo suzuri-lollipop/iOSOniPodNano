@@ -276,10 +276,7 @@ EnterARM(current_thread)
 EnterARM(set_mmu_ttb)
 #if defined(BOARD_CONFIG_S5L8740_N31)
     dsb     sy
-    mrc     p15, 0, r2, c0, c0, 5
-    cmp     r2, #0
-    orrlt   r0, r0, #0x5b
-    orrge   r0, r0, #0x1b
+    orr     r0, r0, #0x48
     mcr     p15, 0, r0, c2, c0, 0
     dsb     sy
     isb     sy
@@ -291,10 +288,7 @@ EnterARM(set_mmu_ttb)
 EnterARM(set_mmu_ttb_alt)
 #if defined(BOARD_CONFIG_S5L8740_N31)
     dsb     sy
-    mrc     p15, 0, r2, c0, c0, 5
-    cmp     r2, #0
-    orrlt   r0, r0, #0x5b
-    orrge   r0, r0, #0x1b
+    orr     r0, r0, #0x48
     mcr     p15, 0, r0, c2, c0, 1
     dsb     sy
     isb     sy

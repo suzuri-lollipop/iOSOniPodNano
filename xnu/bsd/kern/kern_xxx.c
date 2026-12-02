@@ -102,8 +102,17 @@ reboot(struct proc *p, register struct reboot_args *uap, __unused int32_t *retva
 
 	command[0] = '\0';
 
+#if defined(BOARD_CONFIG_S5L8740_N31)
+	if ((error = suser(kauth_cred_get(), &p->p_acflag))) {
+		/* Early iPhone OS SpringBoard runs as mobile and calls reboot(RB_HALT) directly. */
+		if (strcmp(p->p_comm, "SpringBoard") != 0)
+			return(error);
+		error = 0;
+	}
+#else
 	if ((error = suser(kauth_cred_get(), &p->p_acflag)))
 		return(error);	
+#endif
 	
 	if (uap->opt & RB_COMMAND)
 		error = copyinstr(uap->command,

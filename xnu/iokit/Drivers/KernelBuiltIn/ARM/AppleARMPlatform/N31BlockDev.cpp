@@ -38,6 +38,7 @@ int n31_nand_blk_read_stream(uint64_t lba, uint32_t count,
                              void *ctx);
 int n31_nand_blk_write(uint64_t lba, uint32_t count, const void *buf);
 int n31_nand_blk_flush(void);
+int n31_nand_blk_close_active(void);
 int n31_nand_blk_flush_if_idle(uint32_t idle_ticks);
 int n31_nand_is_rw(void);
 }
@@ -52,7 +53,7 @@ extern "C" void n31_blk_flush_for_reboot(void)
         return;
     for (unsigned i = 0; i < 100u; i++) {
         if (IOLockTryLock(gN31BlkNandLock)) {
-            (void)n31_nand_blk_flush();
+            (void)n31_nand_blk_close_active();
             IOLockUnlock(gN31BlkNandLock);
             return;
         }

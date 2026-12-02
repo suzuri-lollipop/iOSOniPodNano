@@ -8,21 +8,66 @@ Contributions are welcome! See [Contributing to iOS on iPod nano](#contributing-
 
 ## Installing iOS on iPod nano
 
-⏳ A small number of iPod nano 7th generation (2012) may no longer start up after installing iOS. If your iPod nano no longer starts up, [follow recovery instructions here](https://github.com/nfzerox/iOSOniPodNano/issues/2#issuecomment-7251043649). Direct downloads have been temporarily removed, and will be reissued after fixes become available.
-
 1. [Install the latest version of NanoApps](https://github.com/nfzerox/NanoApps#download-and-install-nanoapps) on iPod nano.
-2. [Download your favorite iOS release](https://github.com/nfzerox/iOSOniPodNano/releases) (temporarily removed). Unzip it, and copy the "iOS" folder to the top level of your iPod's disk in Finder or File Explorer.
-3. Open the iOS app on iPod nano, choose a version of iOS, and tap Boot.
+2. Download [xnu_ios.bin](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/xnu_ios.bin) and your favorite iOS release: [iPhone OS 2](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/iOS_2.zip), [iPhone OS 3 (recommended)](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/iOS_3.zip), [iOS 4.2.1](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/iOS_4.zip), [iOS 4.3.5](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/iOS_4_3_5.zip), [iOS 5](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/iOS_5.zip), or [iOS 6](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/iOS_6.zip), then unzip it.
+3. Copy [xnu_ios.bin](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/xnu_ios.bin) and the unzipped `iOS *.img` file into the "iOS" folder at the top level of your iPod's disk, then safely eject your iPod.
+4. Open the iOS app on iPod nano, choose a version of iOS, and tap Boot.
 
-To restart from iOS back to nanoOS, press and hold Home and Power. To allow iPod nano to be locked and put into sleep, turn off Settings > Advanced > Skip Lock.
+Note: When upgrading to a new release, always update [NanoApps](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-disk.zip), [xnu_ios.bin](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/xnu_ios.bin), and [iOS images](https://github.com/nfzerox/iOSOniPodNano/releases) together.
 
-iPhone OS 2 and iPhone OS 3 are recommended for optimal performance. iOS 4 up to iOS 6 trades performance for app compatibility. iOS 7 up to iOS 10 are extremely slow and mostly provided for hobbyists to experiment with. iPhone OS 1 exhibits graphical corruption issues.
+## Frequently Asked Questions
 
-All iOS releases share the same xnu_ios.bin kernel file, and you can have multiple iOS filesystem images under the "iOS" folder at the top level of your iPod's disk. You can switch between them in the iOS app, or choose to automatically boot to iOS instead of nanoOS.
+### Which iOS version should I install?
 
-If you run into issues or need help with setup, point [Codex](https://chatgpt.com/codex), [Antigravity](https://antigravity.google), or [Claude Code](https://claude.com/product/claude-code) at this repository, then ask it to diagnose live and fix the issue. Because many issues can be specific to your setup, or apps and games you'd like to run, this is usually the easiest way to fix issues. If you find a solution, please [open a pull request](https://github.com/nfzerox/iOSOniPodNano/pulls). Contributions are welcome!
+iPhone OS 3 and iPhone OS 2 are recommended for optimal performance. iOS 4 up to iOS 6 trades performance for app compatibility. These releases are available as [direct downloads](https://github.com/nfzerox/iOSOniPodNano/releases).
 
-Power users and developers can open Terminal on Mac and run the following command, which builds iOS on iPod nano from source, offers more installation options and flexibility, inlcuding the ability to set a different partition size for iOS, or run iOS in the NanoEmu emulator:
+iOS 7 up to iOS 10 are very slow on 64 MB of RAM, and are provided for hobbyists to experiment with. iPhone OS 1 currently exhibits graphical corruption issues. As a result, these releases don't currently have direct downloads, and you can [install them from source](#installing-ios-on-ipod-nano-from-source).
+
+### Can I install multiple iOS versions at the same time?
+
+Yes. All iOS releases share the same [xnu_ios.bin](https://github.com/nfzerox/iOSOniPodNano/releases/latest/download/xnu_ios.bin) kernel file, and you can place multiple `iOS *.img` files inside the "iOS" folder at the top level of your iPod's disk, like this:
+
+```
+iPod Disk/
+├── Apps/
+├── Data/
+└── iOS/
+    ├── xnu_ios.bin
+    └── iOS *.img
+    └── iOS *.img
+    └── iOS *.img
+└── Library/
+```
+
+You can switch between them from the iOS app on your iPod, and configure options such as Auto-Boot, or optional CPU Overclocking in Boot Settings.
+
+### How do I adjust overclocking, app scaling, or other iPod nano settings?
+
+By default, iOS runs at stock 342 MHz for maximum stability. If you want extra performance, open iOS > Boot Settings > CPU Overclock, and choose 532 MHz or 684 MHz. If you experience freezes or panics, switch back to 342 MHz.
+
+When an app or game looks clipped or needs a different fit, use Settings > Zoom to switch between Automatic, Adaptive, Scale to Fill, Scale to Fit, and Stretch to Fill. To use Slide to Unlock, turn off Settings > Advanced > Skip Lock. When Auto Boot is on, hold Volume Up as soon as the Apple logo appears to boot into nanoOS instead of iOS.
+
+### My iPod nano is stuck on the Apple logo after installing an earlier release of iOS on iPod nano. How do I recover it?
+
+Earlier releases of iOS on iPod nano may cause a small number of iPod nano 7th generation (2012) units to get stuck on the Apple logo during boot. This issue is resolved in the current release, and affected devices can be recovered while preserving media and data.
+
+To get started, connect your iPod nano to your Mac using a [Lightning to USB-A Cable](https://www.apple.com/shop/product/muqw3am/a/lightning-to-usb-cable-1-m) (with a [USB-C to USB-A Adapter](https://www.apple.com/shop/product/mw5l3am/a/usb-c-to-usb-adapter) if your Mac only has USB-C ports). Then open Terminal, run the commands below, and follow the on-screen instructions.
+
+```sh
+git clone https://github.com/nfzerox/iOSOniPodNano.git
+cd iOSOniPodNano
+./start unbrick
+```
+
+### I ran into a crash, bug, or other issue. What should I do?
+
+First, update to the latest version of iOS on iPod nano, and [check existing issues on Github](https://github.com/nfzerox/iOSOniPodNano/issues?q=is%3Aissue). If issues remain, point [Codex](https://chatgpt.com/codex), [Antigravity](https://antigravity.google), or [Claude Code](https://claude.com/product/claude-code) at this repository and ask it to diagnose live and fix the issue. Because many issues are specific to your setup or the apps and games you want to run, this is usually the fastest way to troubleshoot.
+
+If you find a fix, please [open a pull request](https://github.com/nfzerox/iOSOniPodNano/pulls). If you don't have access to a frontier coding agent, ask for help in the [iOS and NanoApps Discord](https://discord.gg/Er3KJwaCMg) or [create a new issue on Github](https://github.com/nfzerox/iOSOniPodNano/issues).
+
+## Installing iOS on iPod nano from source
+
+Power users and developers can install and run iOS on iPod nano from source, customize partition sizes, or test in the NanoEmu emulator. To get started, open Terminal on Mac and run:
 
 ```sh
 git clone https://github.com/nfzerox/iOSOniPodNano.git

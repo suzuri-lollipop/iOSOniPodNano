@@ -4364,6 +4364,24 @@ void pmap_destroy(pmap_t pmap)
         return;
     }
 
+#if defined(BOARD_CONFIG_S5L8740_N31)
+    /*
+     * Clear any stale active user_pmap pointer before freeing L1 and returning
+     * this pmap to pmap_zone; otherwise LIFO reuse of the same pmap_t address
+     * causes pmap_switch() to skip updating TTBR0!
+     */
+    {
+        spl_t spl;
+        SPLVM(spl);
+        if (current_cpu_datap()->user_pmap == pmap) {
+            current_cpu_datap()->user_pmap = PMAP_NULL;
+            arm_set_context_id(0);
+            arm_context_switch(kernel_pmap->pm_l1_phys);
+        }
+        SPLX(spl);
+    }
+#endif
+
     /*
      * Free the associated objects with the pmap first.
      * Keep pmap->ledger referenced until after PMAP_ZINFO_PFREE() debits it!

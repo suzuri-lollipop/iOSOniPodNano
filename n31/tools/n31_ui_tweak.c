@@ -757,22 +757,33 @@ static void hook_away_set_locked(id self, SEL _cmd, int locked) {
     if (gOrigAwaySetLocked) ((void (*)(id, SEL, int))gOrigAwaySetLocked)(self, _cmd, locked);
 }
 
+static int gBootSkipLockDone = 0;
+
 static void hook_away_front_locked4(id self, SEL _cmd, int a, int b, int c, int d) {
-    /* On boot (screen already on, not dimmed), skip showing Slide to Unlock */
-    if (a && n31_dont_lock_ever()) {
+    /* Skip only the initial boot auto-lock (c != 0); never swallow manual Power lock calls. */
+    if (a && c && !gBootSkipLockDone && n31_dont_lock_ever()) {
         SEL sDim = sel_registerName("isDimmed");
         int dimmed = (MSG_BOOL1(self, sel_registerName("respondsToSelector:"), (id)sDim) && MSG_BOOL(self, sDim)) ? 1 : 0;
-        if (!dimmed && !b) return;
+        if (!dimmed && !b) {
+            gBootSkipLockDone = 1;
+            return;
+        }
     }
+    if (a) gBootSkipLockDone = 1;
     if (gOrigAwayFrontLocked4) ((void (*)(id, SEL, int, int, int, int))gOrigAwayFrontLocked4)(self, _cmd, a, b, c, d);
 }
 
 static void hook_away_front_locked3(id self, SEL _cmd, int a, int b, int c) {
-    if (a && n31_dont_lock_ever()) {
+    /* Skip only the initial boot auto-lock (c != 0); keep manual Power locks intact. */
+    if (a && c && !gBootSkipLockDone && n31_dont_lock_ever()) {
         SEL sDim = sel_registerName("isDimmed");
         int dimmed = (MSG_BOOL1(self, sel_registerName("respondsToSelector:"), (id)sDim) && MSG_BOOL(self, sDim)) ? 1 : 0;
-        if (!dimmed && !b) return;
+        if (!dimmed && !b) {
+            gBootSkipLockDone = 1;
+            return;
+        }
     }
+    if (a) gBootSkipLockDone = 1;
     if (gOrigAwayFrontLocked3) ((void (*)(id, SEL, int, int, int))gOrigAwayFrontLocked3)(self, _cmd, a, b, c);
 }
 
@@ -797,22 +808,24 @@ static int n31_needs_keybag_bypass(void) {
 }
 
 static int hook_dev_locked(id self, SEL _cmd) {
-    if (n31_dont_lock_ever() || n31_needs_keybag_bypass()) return 0;
+    /* On iOS 1-3 (!SBIconListView), never spoof isDeviceLocked=0 so SBAwayController sleep/dim
+     * state transitions work natively; on iOS 4+, bypass missing KeyBag / Skip Lock passcode. */
+    if (objc_getClass("SBIconListView") && (n31_dont_lock_ever() || n31_needs_keybag_bypass())) return 0;
     return gOrigDevLocked ? ((int (*)(id, SEL))gOrigDevLocked)(self, _cmd) : 0;
 }
 
 static int hook_dev_blocked(id self, SEL _cmd) {
-    if (n31_dont_lock_ever() || n31_needs_keybag_bypass()) return 0;
+    if (objc_getClass("SBIconListView") && (n31_dont_lock_ever() || n31_needs_keybag_bypass())) return 0;
     return gOrigDevBlocked ? ((int (*)(id, SEL))gOrigDevBlocked)(self, _cmd) : 0;
 }
 
 static int hook_dev_locked_or_blocked(id self, SEL _cmd) {
-    if (n31_dont_lock_ever() || n31_needs_keybag_bypass()) return 0;
+    if (objc_getClass("SBIconListView") && (n31_dont_lock_ever() || n31_needs_keybag_bypass())) return 0;
     return gOrigDevLockedOrBlocked ? ((int (*)(id, SEL))gOrigDevLockedOrBlocked)(self, _cmd) : 0;
 }
 
 static int hook_dev_passcode(id self, SEL _cmd) {
-    if (n31_dont_lock_ever() || n31_needs_keybag_bypass()) return 0;
+    if (objc_getClass("SBIconListView") && (n31_dont_lock_ever() || n31_needs_keybag_bypass())) return 0;
     return gOrigDevPasscode ? ((int (*)(id, SEL))gOrigDevPasscode)(self, _cmd) : 0;
 }
 

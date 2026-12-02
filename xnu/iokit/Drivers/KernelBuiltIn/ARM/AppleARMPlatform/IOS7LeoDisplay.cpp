@@ -2143,6 +2143,7 @@ void IOS7LabFramebufferClient::noteGraphics(uint32_t kind,uint32_t selector,
  * never execute while transactionLock is held (the callback needs that lock). */
 #if defined(BOARD_CONFIG_S5L8740_N31)
 static volatile uint64_t gN31VsyncEpoch = 0;
+extern "C" int n31_display_is_on(void);
 #endif
 
 IOReturn IOS7LabFramebufferClient::applyVsyncTimer(bool enabled,uint64_t generation)
@@ -2154,6 +2155,13 @@ IOReturn IOS7LabFramebufferClient::applyVsyncTimer(bool enabled,uint64_t generat
         uint64_t interval = __OSAbsoluteTime(intervalTime);
         uint64_t now = mach_absolute_time();
 #if defined(BOARD_CONFIG_S5L8740_N31)
+        if (!n31_display_is_on()) {
+            /* Keep a slow 4 Hz VSync tick while display is off so in-flight backboardd/CA
+             * commits finish and disable VSync cleanly instead of deadlocking SpringBoard. */
+            AbsoluteTime sleepDelay;
+            clock_interval_to_absolutetime_interval(250000, NSEC_PER_USEC, &sleepDelay);
+            vsyncNextDeadline = now + __OSAbsoluteTime(sleepDelay);
+        } else {
         /* Global phase-locked 60.000 Hz VSync grid shared by ALL clients:
          * - Apps (GSHeartbeat / CADisplayLink / UIScrollView): fires at phase +0.0 ms
          * - Compositor (backboardd on iOS 6+, SpringBoard type=0 on iOS <=5): phase +3.7 ms
@@ -2180,6 +2188,7 @@ IOReturn IOS7LabFramebufferClient::applyVsyncTimer(bool enabled,uint64_t generat
         if (target - now < (interval >> 5))
             target += interval;
         vsyncNextDeadline = target;
+        }
 #else
         if (vsyncNextDeadline == 0 || vsyncNextDeadline + interval <= now) {
             vsyncNextDeadline = now + interval;
@@ -2260,34 +2269,8 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
     (void)vsyncWorkLoop->runAction(&IOS7LabFramebufferClient::vsyncWorkAction,this,&action);
 }
 
-#if defined(BOARD_CONFIG_S5L8740_N31)
-extern "C" int n31_display_is_on(void);
-#endif
-
 void IOS7LabFramebufferClient::emitVsyncGated(IOTimerEventSource *sender)
 {
-#if defined(BOARD_CONFIG_S5L8740_N31)
-    if (!n31_display_is_on()) {
-        /* Display is powered OFF (locked/standby): suppress all 60 Hz Mach VSync IPC
-         * so backboardd/SpringBoard stay 100% asleep; poll lightly at 100 ms to resume
-         * cleanly the instant display_power turns back ON. */
-        IOLockLock(transactionLock);
-        bool keepGoing = !vsyncClosed && vsyncRequested && vsyncEnabled &&
-                         IPC_PORT_VALID(vsyncPort) && vsyncCallback;
-        IOLockUnlock(transactionLock);
-        vsyncLastReportedTs = 0;
-        vsyncNextDeadline = 0;
-        if (keepGoing && vsyncTimer) {
-            AbsoluteTime wakeDelay;
-            clock_interval_to_absolutetime_interval(100000, NSEC_PER_USEC, &wakeDelay);
-            uint64_t nextT = mach_absolute_time() + __OSAbsoluteTime(wakeDelay);
-            AbsoluteTime wakeAbs;
-            memcpy(&wakeAbs, &nextT, sizeof(wakeAbs));
-            (void)vsyncTimer->wakeAtTime(wakeAbs);
-        }
-        return;
-    }
-#endif
     OSAsyncReference64 reference;
     uint64_t now = mach_absolute_time();
     AbsoluteTime intervalTime;

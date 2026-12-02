@@ -88,7 +88,12 @@ uint64_t rtclock_timer_scale_convert(void)
     if(!tscFreq)
         return 0;
 
-    ticks = (nsecs * NSEC_PER_SEC / tscFreq);
+    /* Avoid 64-bit overflow of (nsecs * NSEC_PER_SEC) after ~5h07m at 1 MHz! */
+    if (tscFreq == 1000000ULL)
+        return nsecs * 1000ULL;
+    uint64_t sec = nsecs / tscFreq;
+    uint64_t rem = nsecs % tscFreq;
+    ticks = (sec * NSEC_PER_SEC) + ((rem * NSEC_PER_SEC) / tscFreq);
     return ticks;
 }
 

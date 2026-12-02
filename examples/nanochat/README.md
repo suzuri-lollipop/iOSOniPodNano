@@ -43,6 +43,7 @@ Chat commands: `/new` starts a new conversation, `/key` goes back to the setup s
 - `install_emu.sh`: mounts the raw HFS+ image, copies the app to `/Applications`, adds it to
   `com.apple.mobile.installation.plist` (a `uicache` equivalent), then runs
   `hfs_fix_owners.py` and `fsck_hfs` like `build_ios4_rootfs.py`.
+- `tools/png_to_cgbi.py`: converts the icon PNGs to Apple's CgBI format at build time.
 - `tools/hfs_inspect.py`: lists files, modes and owners inside the raw image without mounting
   it (handy for debugging SpringBoard issues).
 
@@ -55,11 +56,11 @@ Chat commands: `/new` starts a new conversation, `/key` goes back to the setup s
   to Scale to Fill).
 - **Make `Info.plist` world-readable.** SpringBoard runs as `mobile`; if `Info.plist` is mode
   600 the app silently disappears from the home screen.
+- **Blank home-screen icon for an app copied into the image.** Adding the app to
+  `com.apple.mobile.installation.plist` gives it a tile and a label, but the icon stays blank
+  until the app is also in the LaunchServices database. Deleting
+  `/var/mobile/Library/Caches/com.apple.LaunchServices-*.csstore` makes iOS rebuild it on the
+  next boot (`install_emu.sh` does this). SpringBoard draws these icons as-is, without masking,
+  so the PNG needs its own rounded corners with real transparency.
 - **"Cannot allocate memory" from `NSURLConnection`** means there is no network interface up,
   i.e. Bluetooth PAN isn't connected.
-
-## Known issue
-
-The home-screen icon shows as a blank tile. The PNGs in `app/` are copied correctly and are
-readable, so SpringBoard seems to need something else (stock icons are CgBI PNGs; clearing
-`com.apple.IconsCache` didn't help). Pointers welcome.

@@ -442,12 +442,11 @@ static void sample_buttons_locked(void)
     }
 
     /* Poll PMU button registers (reg7: bit4=Home, bit5=Power; reg8: bit1=Play)
-     * in ONE 2-byte I2C burst (halves I2C bus time & IODelay spins!). */
+     * in ONE 2-byte I2C burst every 20 ms (2-sample debounce = crisp 20-40 ms both awake & asleep). */
     static uint32_t cached_pmu_btns = 0;
     static uint8_t last_r7 = 0xffu, last_r8 = 0xffu;
     static uint32_t pmu_chg_logs = 0;
-    uint32_t poll_mod = n31_display_is_on() ? 2u : 1u;
-    if (gI2c1Regs && (gPollCounter % poll_mod) == 0u) {
+    if (gI2c1Regs) {
         uint8_t r78[2] = { 0, 0 };
         if (i2c1_read_regs(N31_PMU_ADDR, 7, r78, 2)) {
             int r7 = (int)r78[0];
@@ -521,13 +520,12 @@ extern "C" void n31_pmu_poweroff_rails(void)
     if (!gPmuReady || !gPmuLock || !gI2c1Regs)
         return;
     IOLockLock(gPmuLock);
-    /* Turn off LCD backlight boost, accelerometer, Bluetooth, and display power rails cleanly */
+    /* Power down backlight, accelerometer, and Bluetooth; keep I2C1 powered for wake. */
     (void)pmu_write_reg(0x26, 0x00u);
     (void)pmu_write_reg(0x24, 0x00u);
     (void)pmu_write_reg(0x25, 0x00u);
     accel_set_power_locked(false);
     (void)pmu_write_reg(0x4b, 0x09u); /* hold BT chip in reset */
-    (void)pmu_write_reg(0x10, 0x00u);
     /* Clear sticky PMU W1C event registers so fresh power-button edge registers cleanly */
     (void)pmu_write_reg(0x01, 0xffu);
     (void)pmu_write_reg(0x02, 0xffu);
@@ -536,17 +534,33 @@ extern "C" void n31_pmu_poweroff_rails(void)
     IOLockUnlock(gPmuLock);
 }
 
-/* Lock-free, IRQ-free raw I2C1 read of PMU reg 0x07 for clean power-off wake polling
- * (safe after clock_initialized=FALSE and cpsid aif). Returns 1 if Power button pressed. */
+/* Raw I2C1 read of PMU button registers for power-off wake polling. */
 extern "C" int n31_pmu_power_btn_down_raw(void)
 {
     if (!gPmuReady || !gI2c1Regs)
         return 0;
     i2c1_ungate();
-    int r7 = i2c1_read_reg(N31_PMU_ADDR, 0x07u);
-    if (r7 < 0)
+    uint8_t r78[2] = { 0, 0 };
+    if (!i2c1_read_regs(N31_PMU_ADDR, 7u, r78, 2u)) {
+        i2c1_init();
+        if (!i2c1_read_regs(N31_PMU_ADDR, 7u, r78, 2u))
+            return 0;
+    }
+    return (((r78[0] ^ gR7Idle) & 0x20u) != 0u) ? 1 : 0;
+}
+
+/* Lock-free, IRQ-free raw I2C1 check of PMU reg 0x03 bit 1 (latched Power press edge). */
+extern "C" int n31_pmu_power_btn_edge_raw(void)
+{
+    if (!gPmuReady || !gI2c1Regs)
         return 0;
-    return ((((uint8_t)r7 ^ gR7Idle) & 0x20u) != 0u) ? 1 : 0;
+    i2c1_ungate();
+    int r3 = i2c1_read_reg(N31_PMU_ADDR, 0x03u);
+    if (r3 > 0 && ((uint8_t)r3 & 0x02u)) {
+        (void)i2c1_write_reg(N31_PMU_ADDR, 0x03u, 0x02u);
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" void n31_pmu_set_backlight(int on)
@@ -748,7 +762,8 @@ void N31PowerSource::pmuTick(OSObject *owner, IOTimerEventSource *src)
 {
     N31PowerSource *self = OSDynamicCast(N31PowerSource, owner);
     if (self) self->onTick();
-    if (src) src->setTimeoutMS(n31_display_is_on() ? 25 : 80);
+    /* Keep constant 20 ms polling awake & asleep so quick Power/Home wake taps are never missed */
+    if (src) src->setTimeoutMS(20);
 }
 
 void N31PowerSource::onTick(void)
@@ -756,7 +771,7 @@ void N31PowerSource::onTick(void)
     if (!gPmuReady || !gPmuLock) return;
     IOLockLock(gPmuLock);
     sample_buttons_locked();
-    uint32_t dt_ms = n31_display_is_on() ? 25u : 80u;
+    uint32_t dt_ms = 20u;
     fTickCount += dt_ms;
     /* Auto-suspend MEMS accelerometer after 2 seconds with no client reads (~0.5 uA) */
     if (gAccelPowered) {
