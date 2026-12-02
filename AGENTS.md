@@ -13,10 +13,10 @@ Last updated: 2026-12-02 (Asia/Tokyo).
   CPU overclock is now opt-in (stock 342 MHz default) "to reduce kernel panics",
   NAND free bands are always erased before first write, and PPN 1.0 units fall back
   to RO+COW instead of persistent NAND writes.
-* **The device boots iOS from an official release image** with kernel
-  `xnu_ios.bin` = 4,710,212 bytes, sha256 `bf86a505fa311cc4…` (built by CI from
+* **The device boots iOS** — both `iOS 4.img` and `iOS 2.img` (official release images) —
+  with kernel `xnu_ios.bin` = 4,710,212 bytes, sha256 `bf86a505fa311cc4…` (built by CI from
   `d75150e`, i.e. upstream 1.0.1 + our diagnostics). Before that it panicked in
-  `exec of /sbin/launchd, errno 2` on every boot.
+  `exec of /sbin/launchd, errno 2` on every boot; the DIY image has not been retried since.
 * Current objective: **runtime optimisation** (see "Optimisation map").
 
 ## Layout that matters
@@ -133,35 +133,56 @@ and add the marker to `deploy_kernel.py`.
 
 ## Optimisation map (current objective)
 
-Measure first; there are no timestamps in the log today.
+Measured facts first (all read from the code on 2026-12-02):
 
-0. **How to measure at all**: there is no serial console, and the DRAM log is only drawn on the
-   panic screen, so a *successful* boot cannot be read out over USB on Windows. Two workable
-   instruments: (a) the user's video — ffmpeg frame timestamps give power-on → Apple logo →
-   first iOS frame within ~33 ms; (b) one kernel-side marker: render elapsed milliseconds
-   (`rtclock`) on the splash at a milestone so the video can split the phases.
-1. **Add boot profiling**: timestamped log lines from `rtclock` (pe init → mount → `launchd`
-   start → first frame), plus the on-screen milestone clock mentioned above.
-2. **Remove our own cost.** Done: the `delay(1000000)` in the `N31VH` one-shot dump
-   (`hfs_vfsutils.c`) is gone — it cost up to 2 s of boot for a screen that no longer needs it,
-   because the panic banner carries the same fields. What remains is panic-time only
-   (`n31_init_forensics`, `n31_panic_banner`), i.e. free. Still worth gating behind
-   `n31_debug`: the two `N31VH:` printfs and the mount-stage stores.
-3. **Debug plumbing is expensive by default here**: `SERIAL=3 DEBUG=0x144` and the panic screen
-   waits for KDP ("USING SERIAL KDP / WAITING FOR REMOTE DEBUGGER CONNECTION"). For perf runs:
-   verbose off, KDP off. **TODO**: find which app setting emits these args and their kernel-side cost.
-4. **CPU**: stock 342 MHz is the safe default; `n31_cpu_mhz=532|684` (or the app's
-   Boot Settings ▸ CPU Overclock) is the single biggest lever, and `n31_dvfs` exists — **TODO** map it.
-5. **Memory (64 MB)**: `n31_zram` / `n31_zram_mb` (`xnu/osfmk/vm/n31_zpager.c`) is the main lever
-   for iOS 4+; iOS 2/3 are faster mostly because they need less RAM, not because of the kernel.
-6. **NAND path** (`n31_nand.c`): page cache `gPCache` (`NAND_PCACHE_SLOTS`), 64 KiB stripes,
-   128 free bands for the RW pool, cached DMA on (`CACHED_DMA=1`, `MODE=4`). Upstream's
-   always-erase-before-write trades write bandwidth for correctness — measure the cost on first
-   boot. `n31_nand_rw=0` (RO+COW, no NAND writes at all) is the fastest and is a good A/B baseline.
-7. **Mount cost**: official images are journaled (`attr=0x80002100`, `jib=248812`, `lmv="HFSJ"`),
-   so journal replay runs at every unclean mount. DIY images are non-journaled. Compare mount time.
-8. **Display**: `N31_PRIMARY_565=1` is already on (RGB565 beats BGRA); app-side Zoom mode and
-   Settings ▸ Advanced ▸ Skip Lock also change per-frame and per-boot work.
+* **The panel is MIPI-DSI command mode**: every frame is a full 240×432 push
+  (`n31_lcd_present_fmt()`), and the bridge is held for ~18 ms while it scans out.
+  That caps the visible frame rate near 55 fps *and* the inter-frame wait is a CPU
+  `nop` spin (`n31_lcd_wait_idle()`, and the head of `n31_lcd_present_fmt()`), so
+  the CPU burns a whole scanout per frame. `n31_lcd_remaining_us()` already exists
+  to sleep instead of spin, and the loop breaks early at 15.5 ms when the bridge
+  reports idle — the 18 ms hold is the first real FPS target.
+* **DVFS exists but is unreachable**: `n31_dvfs` gates `gN31CpuBoostCapable`, and the
+  app never sends that argument (see the boot-arg list below), so boost/idle scaling
+  is dead unless the kernel defaults it on for overclock configs — which upstream
+  deliberately avoided ("keep steady 684 MHz to avoid runtime divider-switch glitches").
+  Note `n31_cpu_set_boost()` hardcodes the reported 684/342 pair.
+* **zram is already on**: `n31_zpager.c` defaults `n31_zram=1` with a 12 MiB LZ4 slab
+  cap (`n31_zram_mb` is clamped to 12), so iOS 4+ memory pressure is already mitigated.
+* **NAND page cache is 32 entries** (`NAND_PCACHE_SLOTS`), each a page row; raising it
+  is cheap RAM but must be measured, not assumed.
+* Boot args are built by NanoApps `apps/ios/ios.c: patch_xbot_bundle()` and
+  `rd=disk0 serial=3 debug=0x144` are **hardcoded**, so verbose/serial cost cannot be
+  turned off from the device UI. Keep a copy of that file via
+  `build/probe/fetch_ios_c.py` (it saves `build/probe/NanoApps_ios.c`).
+
+Instrument: `build/probe/fps_probe.py <clip.mp4>` turns a phone video of a repeated
+gesture into effective FPS, animation duty cycle, dead gaps and a per-0.5 s sparkline
+(auto-detects the LCD box; `--crop w,h` to pin it). Compare two clips of the *same*
+action; handheld noise floor is ~2/255, threshold auto ≈8.
+
+Already done: the `delay(1000000)` in the `N31VH` one-shot dump is gone (it cost up to 2 s of
+boot for a readout the panic banner now carries for free). Everything else in the diagnostics
+is panic-time only (`n31_init_forensics`, `n31_panic_banner`); the two `N31VH:` printfs and the
+mount-stage stores are still worth gating behind `n31_debug`.
+
+Open actions, in the order worth trying:
+
+1. **A/B the CPU clock** (no code needed): Boot Settings ▸ CPU Overclock, same gesture,
+   two clips, `fps_probe.py` compares them. 532 MHz first — this unit ran 684 MHz fixed
+   for weeks while something else was broken, so 684 is a second step, not the first.
+2. **Cut the per-frame spin** in the DSI path: release the bridge as soon as the panel
+   reports idle (the 15.5 ms break already exists) instead of holding 18 ms, and let the
+   caller sleep on `n31_lcd_remaining_us()` rather than spin. Measure before and after.
+3. **NAND page cache**: try `NAND_PCACHE_SLOTS` 32 → 64 (≈ +0.25 MiB) and A/B app launch.
+4. **`serial=3 debug=0x144` are hardcoded by the app**; if the serial console is costing
+   runtime prints, neutralising it has to happen kernel-side (gate UART writes on
+   `n31_verbose`), not in the app.
+5. **Mount cost** (boot time, not FPS): official images are journaled
+   (`attr=0x80002100`, `jib=248812`, `lmv="HFSJ"`), so replay runs after an unclean
+   unmount; DIY images are non-journaled. `n31_nand_rw=0` is a cheap fast baseline.
+6. App-side UI settings that change per-frame work: Settings ▸ Zoom mode,
+   Settings ▸ Advanced ▸ Skip Lock.
 
 ## Rules of engagement (this workspace)
 
@@ -178,7 +199,7 @@ Measure first; there are no timestamps in the log today.
 
 ## TODO / open questions
 
-* Which official image did the successful boot use (`iOS 4.img` vs `iOS 2.img`)? Record it.
+* Baseline FPS clips at 342 / 532 MHz are not recorded yet — see action 1 above.
 * Does the DIY image boot now that the extents B-tree is valid? Rebuild it with
   `n31/tools/n31_hfs.py` and retry — the mount-stage banner will name the layer if it still fails.
 * NanoApps on the device predates 1.0.1; it works, but a NanoApps update is required by the
