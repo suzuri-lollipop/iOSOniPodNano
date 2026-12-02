@@ -1321,7 +1321,10 @@ exec_activate_image(struct image_params *imgp)
 again:
 	error = namei(&nd);
 	if (error) {
-		printf("N31EXEC: main namei ERR=%d\n", error);
+		extern char gN31ProfLastExec[24];
+		printf("N31EXEC: namei ERR=%d path=%s last=%s\n", error,
+		       imgp->ip_strings ? imgp->ip_strings : "?", gN31ProfLastExec);
+		delay(3000000);	/* N31: hold this line on the LCD; it scrolls off in <1 frame */
 		goto bad_notrans;
 	}
 	imgp->ip_ndp = &nd;	/* successful namei(); call nameidone() later */

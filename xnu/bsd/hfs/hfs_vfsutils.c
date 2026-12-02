@@ -332,8 +332,10 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	hfs_version = SWAP_BE16(vhp->version);
 
 	/* N31: one-shot volume header diagnostic (boot-log forensics) */
-	printf("N31VH: sig=%c%c attr=0x%x lmv=0x%x jib=%u catStart=%u extStart=%u catBlocks=%u nextAlloc=%u freeBlks=%u\n",
-	       (char)(vhp->signature >> 8), (char)(vhp->signature & 0xff),
+	extern void delay(unsigned int);
+	printf("N31VH: sig=%c%c ver=%u attr=0x%x lmv=0x%x jib=%u catStart=%u extStart=%u catBlocks=%u nextAlloc=%u freeBlks=%u\n",
+	       (char)(signature >> 8), (char)(signature & 0xff),
+	       (unsigned)hfs_version,
 	       (unsigned)SWAP_BE32(vhp->attributes),
 	       (unsigned)SWAP_BE32(vhp->lastMountedVersion),
 	       (unsigned)SWAP_BE32(vhp->journalInfoBlock),
@@ -342,6 +344,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	       (unsigned)SWAP_BE32(vhp->catalogFile.totalBlocks),
 	       (unsigned)SWAP_BE32(vhp->nextAllocation),
 	       (unsigned)SWAP_BE32(vhp->freeBlocks));
+	delay(3000000);	/* N31: hold the VH dump so it can be photographed */
 
 	if (signature == kHFSPlusSigWord) {
 		if (hfs_version != kHFSPlusVersion) {
