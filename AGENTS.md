@@ -161,6 +161,32 @@ gesture into effective FPS, animation duty cycle, dead gaps and a per-0.5 s spar
 (auto-detects the LCD box; `--crop w,h` to pin it). Compare two clips of the *same*
 action; handheld noise floor is ~2/255, threshold auto ≈8.
 
+### Runtime CPU control from Settings ▸ Advanced (added `6390563`)
+
+`kern.n31_cpu` is a string sysctl: reading returns `mhz=342 dvfs=0 high=1`, writing
+`"532"` or `"dvfs=1"` applies it **while iOS runs** — no reboot per sample. It is
+`CTLFLAG_ANYBODY` so SpringBoard can write it. `n31_ui_tweak.c` puts a **CPU Speed**
+child pane (342/532/684, checkmark read back from the kernel) and an **Auto DVFS**
+switch at the top of the existing Advanced pane.
+
+* `n31_cpu_set_target()` normalises to the *pristine* stock CLKCON registers, captured
+  at boot into `gN31StockCon/Div/Pll/1c` before anything writes them — the encoding is
+  never guessed. It slows the buses, parks the CPU on PLL-B/2 and the DRAM/NAND divider
+  (CLKCON+0x1c[31:16]) on PLL-B/3, re-locks PLL-A, and only then replays the proven
+  boot-time sequence, so any target is reachable from any state.
+* Auto DVFS can only be armed above stock: the governor needs the divider pair that only
+  the overclock path sets up. Boot-time `n31_dvfs` stays opt-in, as upstream left it.
+* `n31_cpu_set_boost()` no longer reports a hardcoded 684/342 pair, so the status line is
+  truthful at 532 MHz (`gN31CpuHighMhz`).
+* Deploying the tweak: the dylib lives *inside* the image (`/usr/lib/libn31ui.dylib`,
+  injected via the rootfs builders' `dyld_libs`), so CI's `libn31ui.dylib` asset is
+  written over the file's own blocks in place — `build/probe/patch_image_dylib.py`
+  (`--image "D:/iOS/iOS 4.img"`, `--restore`, `--dry-run`). It pads to the original
+  logical size, so no HFS+ record changes. `build/probe/list_img.py` shows catalog
+  entries (`kind` is `f`/`d`/`l`, paths carry no leading slash).
+  Turn Boot Settings ▸ Persistent Storage OFF first, otherwise the NAND COW pool can keep
+  serving the old blocks; if the new rows never appear, suspect journal replay.
+
 Already done: the `delay(1000000)` in the `N31VH` one-shot dump is gone (it cost up to 2 s of
 boot for a readout the panic banner now carries for free). Everything else in the diagnostics
 is panic-time only (`n31_init_forensics`, `n31_panic_banner`); the two `N31VH:` printfs and the
