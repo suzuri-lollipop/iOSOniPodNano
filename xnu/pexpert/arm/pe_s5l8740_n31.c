@@ -1274,6 +1274,18 @@ static volatile uint32_t gN31ClkSysBase       = 0;
 static volatile uint32_t gN31CurCpuHigh       = 1;
 static volatile uint32_t gN31LastActivityTick = 0;
 
+/* Pristine stock CLKCON registers, captured before anything changes them, so a
+ * runtime switch (Settings > Advanced) can always return to a known-good state
+ * instead of guessing the stock encoding. */
+static volatile uint32_t gN31StockCon = 0, gN31StockDiv = 0;
+static volatile uint32_t gN31StockPll = 0, gN31Stock1c = 0;
+static volatile int      gN31StockSaved = 0;
+/* Runtime CPU target override (0 = use the n31_cpu_mhz boot argument) and the
+ * high frequency of the current boost pair, so the boost path reports the truth
+ * at 532 MHz instead of the hardcoded 684/342. */
+static volatile uint32_t gN31CpuForceMhz = 0;
+static volatile uint32_t gN31CpuHighMhz  = 684u;
+
 int n31_display_is_on(void)
 {
     return gN31DisplayPowerOn ? 1 : 0;
@@ -1297,7 +1309,7 @@ void n31_cpu_set_boost(int high)
         if (n31_clk_wr(0x00u, target)) {
             __asm__ volatile("dsb sy\nisb sy" ::: "memory");
             gN31CurCpuHigh = want;
-            gN31CpuMhz = want ? 684u : 342u;
+            gN31CpuMhz = want ? gN31CpuHighMhz : gN31CpuHighMhz / 2u;
         }
     }
     ml_set_interrupts_enabled(istate);
@@ -1380,6 +1392,15 @@ static void n31_boost_cpu_clock(void)
     if (!gN31ClkBase || !gN31TimerBase)
         return;
 
+    if (!gN31StockSaved) {
+        /* Save the untouched state first: every later step derives from it. */
+        gN31StockCon   = REG32(gN31ClkBase + 0x00u);
+        gN31StockDiv   = REG32(gN31ClkBase + 0x04u);
+        gN31StockPll   = REG32(gN31ClkBase + 0x20u);
+        gN31Stock1c    = REG32(gN31ClkBase + 0x1cu);
+        gN31StockSaved = 1;
+    }
+
     uint32_t actlr = 0, cpacr = 0, mvfr0 = 0, mvfr1 = 0;
     __asm__ volatile("mrc p15, 0, %0, c1, c0, 1" : "=r"(actlr));
     __asm__ volatile("mrc p15, 0, %0, c1, c0, 2" : "=r"(cpacr));
@@ -1390,11 +1411,15 @@ static void n31_boost_cpu_clock(void)
     kprintf(KPRINTF_PREFIX "Cortex-A5 ACTLR=0x%08x CPACR=0x%08x MVFR0=0x%08x MVFR1=0x%08x\n",
             actlr, cpacr, mvfr0, mvfr1);
 
-    uint32_t target_mhz = 342u;
-    (void)PE_parse_boot_argn("n31_cpu_mhz", &target_mhz, sizeof(target_mhz));
-    if (target_mhz != 342u && target_mhz != 532u && target_mhz != 684u)
+    uint32_t target_mhz = gN31CpuForceMhz;
+    if (target_mhz != 342u && target_mhz != 532u && target_mhz != 684u) {
         target_mhz = 342u;
+        (void)PE_parse_boot_argn("n31_cpu_mhz", &target_mhz, sizeof(target_mhz));
+        if (target_mhz != 342u && target_mhz != 532u && target_mhz != 684u)
+            target_mhz = 342u;
+    }
     if (target_mhz == 342u) {
+        gN31CpuHighMhz = 684u;
         gN31CpuMhz = 342u;
         kprintf(KPRINTF_PREFIX "CPU clock at stock 342 MHz (pass n31_cpu_mhz=532|684 to overclock)\n");
         return;
@@ -1446,6 +1471,7 @@ static void n31_boost_cpu_clock(void)
 
     if (ok) {
         gN31CpuMhz = target_mhz;
+        gN31CpuHighMhz = target_mhz;
         int dvfs = 0;
         (void)PE_parse_boot_argn("n31_dvfs", &dvfs, sizeof(dvfs));
         gN31ClkSysBase = sys;
@@ -1473,6 +1499,108 @@ static void n31_boost_cpu_clock(void)
     (void)n31_clk_wr(0x04u, 0x00404240u);
     (void)n31_clk_wr(0x1cu, old1c);
     kprintf(KPRINTF_PREFIX "CPU clock boost rolled back to stock 342 MHz\n");
+}
+
+/* Walk back to the saved stock clock state. Same order as the boot-time rollback:
+ * slow the buses, park the CPU on PLL-B/2 and the DRAM/NAND divider (CLKCON+0x1c
+ * [31:16]) on PLL-B/3, and only then re-lock PLL-A, so nothing that is running
+ * off PLL-A is left clocked by a PLL in flight. */
+static void n31_cpu_restore_stock(void)
+{
+    uint32_t c1c = REG32(gN31ClkBase + 0x1cu);
+
+    if (!gN31StockSaved)
+        return;
+    (void)n31_clk_wr(0x04u, 0x00424642u);
+    (void)n31_clk_wr(0x00u, gN31StockCon ^ 0x3000u);
+    if (((c1c >> 28) & 3u) == 1u)
+        (void)n31_clk_wr(0x1cu, (c1c & ~0x3fff0000u) | 0x20020000u);
+    (void)n31_clk_set_plla(gN31StockPll);
+    (void)n31_clk_wr(0x00u, gN31StockCon);
+    (void)n31_clk_wr(0x04u, gN31StockDiv);
+    (void)n31_clk_wr(0x1cu, gN31Stock1c);
+    gN31ClkSysBase  = gN31StockCon;
+    gN31CurCpuHigh  = 1u;
+    gN31CpuHighMhz  = 684u;
+    gN31CpuMhz      = 342u;
+}
+
+/* Runtime CPU speed switch behind kern.n31_cpu (Settings > Advanced).
+ * Normalises to the saved stock registers first, then replays the boot-time
+ * sequence, so 342/532/684 are reachable from any state. Returns 0 on success;
+ * a non-zero return means the hardware refused and the unit is at stock.
+ * A unit that cannot take the clock simply panics, and a panic reboots into
+ * nanoOS on its own - the nanoOS side is untouched, so this is recoverable. */
+int n31_cpu_set_target(uint32_t mhz)
+{
+    if (mhz != 342u && mhz != 532u && mhz != 684u)
+        return -1;
+    if (!gN31ClkBase || !gN31StockSaved)
+        return -2;
+
+    gN31CpuBoostCapable = 0;          /* the 200 ms governor must not race us */
+    n31_cpu_restore_stock();
+    if (mhz == 342u) {
+        gN31CpuForceMhz = 0u;
+        kprintf(KPRINTF_PREFIX "CPU speed set to stock 342 MHz\n");
+        return 0;
+    }
+    gN31CpuForceMhz = mhz;
+    n31_boost_cpu_clock();
+    if (gN31CpuMhz != mhz) {
+        gN31CpuForceMhz = 0u;
+        kprintf(KPRINTF_PREFIX "CPU speed %u MHz refused, staying at 342 MHz\n", mhz);
+        return -3;
+    }
+    return 0;
+}
+
+/* Runtime on/off switch for the idle-down governor (n31_dvfs at boot is opt-in).
+ * Boost needs the divider pair that only the overclock path sets up, so it can
+ * only be armed above stock. */
+int n31_cpu_set_dvfs(int on)
+{
+    if (!gN31ClkBase)
+        return -1;
+    if (on && (gN31CpuMhz == 342u || !gN31ClkSysBase))
+        return -2;
+    gN31CpuBoostCapable = on ? 1 : 0;
+    if (!on && !gN31CurCpuHigh)
+        n31_cpu_set_boost(1);
+    return 0;
+}
+
+/* Status line for the Settings pane, e.g. "mhz=532 dvfs=0 high=1".
+ * Hand-rolled digits: pexpert links no libc printf family here. */
+int n31_cpu_status_format(char *out, int cap)
+{
+    static const char pre[] = "mhz=";
+    static const char mid[] = " dvfs=";
+    static const char tail[] = " high=";
+    uint32_t vals[3] = { gN31CpuMhz, gN31CpuBoostCapable ? 1u : 0u, gN31CurCpuHigh };
+    const char *lit[3] = { pre, mid, tail };
+    int k = 0;
+
+    if (!out || cap < 16)
+        return 0;
+    for (int i = 0; i < 3; i++) {
+        char num[11];
+        int ni = 0;
+        uint32_t v = vals[i];
+        const char *s = lit[i];
+        while (*s && k < cap - 1)
+            out[k++] = *s++;
+        if (!v)
+            num[ni++] = '0';
+        while (v && ni < 11) {
+            num[ni++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (ni > 0 && k < cap - 1)
+            out[k++] = num[--ni];
+    }
+    out[k] = '\0';
+    return k;
 }
 
 void S5L8740_uart_init(void)

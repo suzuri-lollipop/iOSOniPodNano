@@ -2299,6 +2299,63 @@ SYSCTL_PROC(_kern, OID_AUTO, n31_ctl,
 	CTLFLAG_LOCKED | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLTYPE_STRING,
 	NULL, 0,
 	sysctl_n31_ctl, "A", "n31_ctl");
+
+extern int n31_cpu_status_format(char *out, int cap);
+extern int n31_cpu_set_target(uint32_t mhz);
+extern int n31_cpu_set_dvfs(int on);
+
+/* CPU speed control for the Settings > Advanced pane: reading returns
+ * "mhz=342 dvfs=0 high=1", writing takes "<mhz>", "dvfs=<0|1>" or both.
+ * CTLFLAG_ANYBODY because SpringBoard (not root) writes it. */
+STATIC int
+sysctl_n31_cpu(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[64];
+	int err;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		size_t n = req->newlen;
+		uint32_t mhz = 0;
+		int dvfs = -1;
+		char *p = buf;
+
+		if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+		err = SYSCTL_IN(req, buf, n);
+		if (err) return err;
+		buf[n] = '\0';
+		while (*p) {
+			while (*p == ' ' || *p == '\t') p++;
+			if (!*p) break;
+			if (*p >= '0' && *p <= '9') {
+				while (*p >= '0' && *p <= '9') {
+					mhz = mhz * 10u + (uint32_t)(*p - '0');
+					p++;
+				}
+			} else if ((p[0] == 'd' || p[0] == 'D') && (p[1] == 'v' || p[1] == 'V') &&
+				   (p[2] == 'f' || p[2] == 'F') && (p[3] == 's' || p[3] == 'S') && p[4] == '=') {
+				dvfs = (p[5] == '1') ? 1 : 0;
+				p += 6;
+			}
+			while (*p && *p != ' ') p++;
+		}
+		if (!mhz && dvfs < 0)
+			return EINVAL;
+		if (mhz) {
+			err = n31_cpu_set_target(mhz);
+			if (err)
+				return (err == -1) ? EINVAL : EIO;
+		}
+		if (dvfs >= 0 && n31_cpu_set_dvfs(dvfs) != 0)
+			return EINVAL;
+		return 0;
+	}
+	n31_cpu_status_format(buf, sizeof(buf));
+	return sysctl_io_string(req, buf, strlen(buf), 0, NULL);
+}
+SYSCTL_PROC(_kern, OID_AUTO, n31_cpu,
+	CTLFLAG_LOCKED | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLTYPE_STRING,
+	NULL, 0,
+	sysctl_n31_cpu, "A", "n31_cpu");
 #endif
 
 SYSCTL_INT(_kern, KERN_MAXFILES, maxfiles, 

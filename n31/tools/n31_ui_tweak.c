@@ -4401,6 +4401,190 @@ static id n31_scaling_specifiers(id self, SEL _cmd) {
     return retained;
 }
 
+/* ---------------------------------------------------------------------------
+ * Runtime CPU speed control, Settings > Advanced > Performance.
+ *
+ * The channel is the kern.n31_cpu sysctl: reading returns "mhz=342 dvfs=0
+ * high=1", writing "<mhz>" or "dvfs=<0|1>" applies it immediately with no
+ * reboot. The kernel refuses a frequency it cannot re-lock and stays at stock,
+ * so a refused row simply keeps its old checkmark.
+ * ------------------------------------------------------------------------- */
+static int n31_cpu_write(const char *what) {
+    static int (*fn_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        fn_sysctlbyname = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym((void *)-2, "sysctlbyname");
+    }
+    if (!fn_sysctlbyname || !what || !what[0]) return -1;
+    size_t len = 0;
+    while (what[len]) len++;
+    return fn_sysctlbyname("kern.n31_cpu", NULL, NULL, (void *)what, len);
+}
+
+static int n31_cpu_field(const char *key) {
+    static int (*fn_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
+    static int resolved = 0;
+    char buf[64];
+    size_t len = sizeof(buf) - 1;
+    const char *p;
+    int v = -1;
+
+    if (!resolved) {
+        resolved = 1;
+        fn_sysctlbyname = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym((void *)-2, "sysctlbyname");
+    }
+    if (!fn_sysctlbyname) return -1;
+    buf[0] = '\0';
+    if (fn_sysctlbyname("kern.n31_cpu", buf, &len, NULL, 0) != 0) return -1;
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
+    p = strstr(buf, key);
+    if (!p) return -1;
+    p += strlen(key);
+    if (*p != '=') return -1;
+    p++;
+    v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    return v;
+}
+
+static int n31_cpu_current(void) { return n31_cpu_field("mhz"); }
+static int n31_cpu_dvfs_on(void)  { return n31_cpu_field("dvfs") > 0 ? 1 : 0; }
+
+static int n31_cpu_mhz_for_row(int grp, int row) {
+    if (grp != 0) return -1;
+    if (row == 0) return 342;
+    if (row == 1) return 532;
+    if (row == 2) return 684;
+    return -1;
+}
+
+static id n31_cpu_make_row(Class clsSpec, const char *title, int mhz) {
+    id sp = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
+        (id)clsSpec,
+        sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:"),
+        nsstr(title), NULL, NULL, NULL, NULL, 3 /* PSListItemCell */, NULL);
+    if (sp) MSG_VOID2(sp, sel_registerName("setProperty:forKey:"), nsnum_int(mhz), nsstr("N31CpuMhz"));
+    return sp;
+}
+
+static id n31_cpu_specifiers(id self, SEL _cmd) {
+    (void)_cmd;
+    id existing = get_ivar_id(self, "_specifiers", 0);
+    if (existing) return existing;
+    Class clsMA = objc_getClass("NSMutableArray");
+    Class clsSpec = objc_getClass("PSSpecifier");
+    if (!clsMA || !clsSpec) return NULL;
+    id arr = MSG_ID((id)clsMA, sel_registerName("array"));
+
+    id grp = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
+        (id)clsSpec,
+        sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:"),
+        nsstr("CPU Speed"), NULL, NULL, NULL, NULL, 0 /* PSGroupCell */, NULL);
+    if (grp) {
+        MSG_VOID2(grp, sel_registerName("setProperty:forKey:"),
+                  nsstr("Applied instantly, no reboot. 532 and 684 MHz are faster but can"
+                        " panic some units; a panic simply reboots into nanoOS."),
+                  nsstr("footerText"));
+        MSG_VOID1(arr, sel_registerName("addObject:"), grp);
+    }
+    id r1 = n31_cpu_make_row(clsSpec, "Stock (342 MHz)", 342);
+    id r2 = n31_cpu_make_row(clsSpec, "Overclock (532 MHz)", 532);
+    id r3 = n31_cpu_make_row(clsSpec, "Maximum (684 MHz)", 684);
+    if (r1) MSG_VOID1(arr, sel_registerName("addObject:"), r1);
+    if (r2) MSG_VOID1(arr, sel_registerName("addObject:"), r2);
+    if (r3) MSG_VOID1(arr, sel_registerName("addObject:"), r3);
+
+    id retained = MSG_ID(arr, sel_registerName("retain"));
+    set_ivar_id(self, "_specifiers", retained);
+    return retained;
+}
+
+static void n31_cpu_apply_check(id self, id cell, id indexPath) {
+    if (!cell || !indexPath) return;
+    id sp = n31_picker_spec_for_ip(self, indexPath);
+    id mObj = sp ? MSG_ID1(sp, sel_registerName("propertyForKey:"), nsstr("N31CpuMhz")) : NULL;
+    if (!mObj) return;
+    int cur = n31_cpu_current();
+    int rowMhz = MSG_INT(mObj, sel_registerName("intValue"));
+    int isSel = (cur > 0 && cur == rowMhz) ? 1 : 0;
+    SEL sSetChecked = sel_registerName("setChecked:");
+    if (MSG_BOOL1(cell, sel_registerName("respondsToSelector:"), (id)sSetChecked))
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(cell, sSetChecked, isSel ? 1 : 0);
+    SEL sSetAcc = sel_registerName("setAccessoryType:");
+    if (MSG_BOOL1(cell, sel_registerName("respondsToSelector:"), (id)sSetAcc))
+        MSG_SET_INT(cell, sSetAcc, isSel ? 3 /* UITableViewCellAccessoryCheckmark */ : 0);
+}
+
+static id n31_cpu_cell_for_row(id self, SEL _cmd, id tv, id indexPath) {
+    typedef id (*SuperCellFn)(struct n31_super_call *, SEL, id, id);
+    SuperCellFn fn = (SuperCellFn)dlsym((void *)-2, "objc_msgSendSuper");
+    struct n31_super_call sup = { self, objc_getClass("PSListController") };
+    id cell = fn ? fn(&sup, _cmd, tv, indexPath) : NULL;
+    n31_cpu_apply_check(self, cell, indexPath);
+    return cell;
+}
+
+static void n31_cpu_will_display_cell(id self, SEL _cmd, id tv, id cell, id indexPath) {
+    (void)_cmd; (void)tv;
+    n31_cpu_apply_check(self, cell, indexPath);
+}
+
+static void n31_cpu_apply_mhz(int mhz) {
+    char num[8];
+    int k = 0;
+    char tmp[8];
+    int t = 0;
+    if (mhz <= 0) return;
+    do { tmp[t++] = (char)('0' + (mhz % 10)); mhz /= 10; } while (mhz && t < 8);
+    while (t > 0 && k < 7) num[k++] = tmp[--t];
+    num[k] = '\0';
+    n31_cpu_write(num);
+}
+
+static void n31_cpu_did_select_row(id self, SEL _cmd, id tv, id indexPath) {
+    (void)_cmd;
+    id sp = n31_picker_spec_for_ip(self, indexPath);
+    id mObj = sp ? MSG_ID1(sp, sel_registerName("propertyForKey:"), nsstr("N31CpuMhz")) : NULL;
+    if (mObj) n31_cpu_apply_mhz(MSG_INT(mObj, sel_registerName("intValue")));
+    ((void (*)(id, SEL, id, BOOL))objc_msgSend)(tv, sel_registerName("deselectRowAtIndexPath:animated:"), indexPath, 1);
+    MSG_VOID(tv, sel_registerName("reloadData"));
+}
+
+static BOOL n31_cpu_is_radio_group(id self, SEL _cmd, id tbl, int grp) {
+    (void)self; (void)_cmd; (void)tbl;
+    return (grp == 0) ? 1 : 0;   /* let iPhone OS 2 draw the single checkmark itself */
+}
+
+static BOOL n31_cpu_is_row_checked(id self, SEL _cmd, id tbl, int row, int grp) {
+    (void)self; (void)_cmd; (void)tbl;
+    int m = n31_cpu_mhz_for_row(grp, row);
+    int cur = n31_cpu_current();
+    return (m > 0 && m == cur) ? 1 : 0;
+}
+
+static void n31_cpu_ios2_did_select(id self, SEL _cmd, id tbl, int row, int grp) {
+    (void)self; (void)_cmd; (void)tbl;
+    n31_cpu_apply_mhz(n31_cpu_mhz_for_row(grp, row));
+}
+
+static id n31_get_auto_dvfs(id self, SEL _cmd, id spec) {
+    (void)self; (void)_cmd; (void)spec;
+    return nsnum_int(n31_cpu_dvfs_on() ? 1 : 0);
+}
+
+static void n31_set_auto_dvfs(id self, SEL _cmd, id value, id spec) {
+    (void)self; (void)_cmd; (void)spec;
+    if (!value) return;
+    /* The kernel refuses the governor at stock 342 MHz (there is no lower
+     * divider to drop to), in which case the switch reverts on the next reload. */
+    if (MSG_INT(value, sel_registerName("intValue")))
+        n31_cpu_write("dvfs=1");
+    else
+        n31_cpu_write("dvfs=0");
+}
+
 static id n31_advanced_specifiers(id self, SEL _cmd) {
     (void)_cmd;
     id existing = get_ivar_id(self, "_specifiers", 0);
@@ -4409,6 +4593,39 @@ static id n31_advanced_specifiers(id self, SEL _cmd) {
     Class clsSpec = objc_getClass("PSSpecifier");
     if (!clsMA || !clsSpec) return NULL;
     id arr = MSG_ID((id)clsMA, sel_registerName("array"));
+
+    /* Performance first: the CPU knobs are the reason anyone opens this pane. */
+    id perfGrp = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
+        (id)clsSpec,
+        sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:"),
+        nsstr("Performance"), NULL, NULL, NULL, NULL, 0 /* PSGroupCell */, NULL);
+    if (perfGrp) {
+        MSG_VOID2(perfGrp, sel_registerName("setProperty:forKey:"),
+                  nsstr("CPU speed applies instantly. Auto DVFS holds the CPU low when the"
+                        " screen is idle and boosts on touch (needs an overclock speed)."),
+                  nsstr("footerText"));
+        MSG_VOID1(arr, sel_registerName("addObject:"), perfGrp);
+    }
+    id cpuLink = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
+        (id)clsSpec,
+        sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:"),
+        nsstr("CPU Speed"), self, NULL, NULL,
+        objc_getClass("N31CpuSpeedController"), 1 /* PSLinkCell */, NULL);
+    if (cpuLink) {
+        MSG_VOID2(cpuLink, sel_registerName("setProperty:forKey:"), nsstr("N31_CPU_SPEED"), nsstr("id"));
+        MSG_VOID1(arr, sel_registerName("addObject:"), cpuLink);
+    }
+    id dvfsSw = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
+        (id)clsSpec,
+        sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:"),
+        nsstr("Auto DVFS"), self,
+        sel_registerName("setAutoDvfs:forSpecifier:"),
+        sel_registerName("getAutoDvfsForSpecifier:"),
+        NULL, 6 /* PSSwitchCell */, NULL);
+    if (dvfsSw) {
+        MSG_VOID2(dvfsSw, sel_registerName("setProperty:forKey:"), nsstr("N31_AUTO_DVFS"), nsstr("id"));
+        MSG_VOID1(arr, sel_registerName("addObject:"), dvfsSw);
+    }
 
     id grp = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
         (id)clsSpec,
@@ -4461,6 +4678,19 @@ static id n31_advanced_specifiers(id self, SEL _cmd) {
 
 static void register_app_scaling_controller(void) {
     Class superCls = objc_getClass("PSListController");
+    if (superCls && !objc_getClass("N31CpuSpeedController")) {
+        Class ccls = objc_allocateClassPair(superCls, "N31CpuSpeedController", 0);
+        if (ccls) {
+            class_addMethod(ccls, sel_registerName("specifiers"), (IMP)n31_cpu_specifiers, "@@:");
+            class_addMethod(ccls, sel_registerName("tableView:cellForRowAtIndexPath:"), (IMP)n31_cpu_cell_for_row, "@@:@@");
+            class_addMethod(ccls, sel_registerName("tableView:willDisplayCell:forRowAtIndexPath:"), (IMP)n31_cpu_will_display_cell, "v@:@@@");
+            class_addMethod(ccls, sel_registerName("tableView:didSelectRowAtIndexPath:"), (IMP)n31_cpu_did_select_row, "v@:@@");
+            class_addMethod(ccls, sel_registerName("preferencesTable:isRadioGroup:"), (IMP)n31_cpu_is_radio_group, "c@:@i");
+            class_addMethod(ccls, sel_registerName("preferencesTable:isRow:checkedInRadioGroup:"), (IMP)n31_cpu_is_row_checked, "c@:@ii");
+            class_addMethod(ccls, sel_registerName("preferencesTable:didSelectRow:inGroup:"), (IMP)n31_cpu_ios2_did_select, "v@:@ii");
+            objc_registerClassPair(ccls);
+        }
+    }
     if (superCls && !objc_getClass("N31AppZoomPickerController")) {
         Class pcls = objc_allocateClassPair(superCls, "N31AppZoomPickerController", 0);
         if (pcls) {
@@ -4494,6 +4724,8 @@ static void register_app_scaling_controller(void) {
             class_addMethod(acls, sel_registerName("setDisableLockScreen:forSpecifier:"), (IMP)n31_set_disable_lock_screen, "v@:@@");
             class_addMethod(acls, sel_registerName("getScreenshotModeForSpecifier:"), (IMP)n31_get_screenshot_mode, "@@:@");
             class_addMethod(acls, sel_registerName("setScreenshotMode:forSpecifier:"), (IMP)n31_set_screenshot_mode, "v@:@@");
+            class_addMethod(acls, sel_registerName("getAutoDvfsForSpecifier:"), (IMP)n31_get_auto_dvfs, "@@:@");
+            class_addMethod(acls, sel_registerName("setAutoDvfs:forSpecifier:"), (IMP)n31_set_auto_dvfs, "v@:@@");
             objc_registerClassPair(acls);
         }
     }
