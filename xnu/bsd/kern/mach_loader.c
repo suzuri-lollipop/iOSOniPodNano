@@ -1721,13 +1721,25 @@ get_macho_vnode(
 	NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | LOCKLEAF, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
 
 	if ((error = namei(ndp)) != 0) {
-		if (error == ENOENT) {
-			printf("N31EXEC: namei ENOENT path=%s\n", path);
-			error = LOAD_ENOENT;
-		} else {
-			printf("N31EXEC: namei ERR=%d path=%s\n", error, path);
-			error = LOAD_FAILURE;
+#if defined(BOARD_CONFIG_S5L8740_N31)
+		/* N31: remember the path (this is also how /usr/lib/dyld gets
+		 * looked up) so the init-exec panic can show it on the splash. */
+		{
+			extern int  gN31NameiErr;
+			extern char gN31NameiPath[64];
+			const char *pp = path;
+			unsigned  k = 0;
+
+			gN31NameiErr = error;
+			if (pp) {
+				for (; k < 63u && pp[k]; k++)
+					gN31NameiPath[k] = pp[k];
+			}
+			gN31NameiPath[k] = '\0';
 		}
+#endif
+		printf("N31EXEC: namei ERR=%d path=%s\n", error, path ? path : "?");
+		error = (error == ENOENT) ? LOAD_ENOENT : LOAD_FAILURE;
 		return(error);
 	}
 	nameidone(ndp);

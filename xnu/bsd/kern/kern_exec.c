@@ -83,7 +83,6 @@
  */
 #include <machine/reg.h>
 #include <machine/cpu_capabilities.h>
-#include <kern/misc_protos.h>	/* N31: delay() before init-exec panic */
 
 #include <sys/param.h>
 #include <arm/ios7_compat.h>
@@ -1278,6 +1277,60 @@ struct execsw {
  *	vn_rdwr:???			[anything vn_rdwr can return]
  *	<ex_imgact>:???			[anything an imgact can return]
  */
+#if defined(BOARD_CONFIG_S5L8740_N31)
+/*
+ * N31: init-exec forensics.  The Nano has no serial console and the LCD log
+ * scrolls faster than a camera can catch it, so every fact we gather about the
+ * init exec failure is folded into the panic *string*: the panic splash is a
+ * static screen held for ~15s, so it can be photographed at leisure.
+ */
+int		gN31NameiErr;			/* errno of the failing namei()		*/
+char		gN31NameiPath[64];		/* path that failed namei()		*/
+int		gN31InitProbe[8];		/* vnode_lookup() err, per path below	*/
+u_int64_t	gN31InitSize;			/* /sbin/launchd size, as the kernel sees it */
+char		gN31RootFs[16] = "none";	/* fs type of rootvp			*/
+
+static const char *const gN31InitPaths[8] = {
+	"/sbin", "/sbin/launchd", "/SBIN", "/bin",
+	"/usr/lib/dyld", "/usr", "/etc", "/dev"
+};
+
+errno_t vnode_lookup(const char *, int, vnode_t *, vfs_context_t);
+void	vnode_vfsname(vnode_t, char *);
+
+static void
+n31_init_forensics(void)
+{
+	vfs_context_t	ctx = vfs_context_current();
+	int		i;
+
+	for (i = 0; i < 8; i++) {
+		vnode_t		vp = NULLVP;
+
+		gN31InitProbe[i] = vnode_lookup(gN31InitPaths[i], 0, &vp, ctx);
+		if (vp) {
+			if (i == 1) {
+				off_t	sz = 0;
+				(void) vnode_size(vp, &sz, ctx);
+				gN31InitSize = (u_int64_t)sz;
+			}
+			(void) vnode_put(vp);
+		}
+	}
+	if (rootvp)
+		vnode_vfsname(rootvp, gN31RootFs);
+
+	printf("N31P1 root=%s sz=%u ni=%d\n", gN31RootFs,
+	       (unsigned)gN31InitSize, gN31NameiErr);
+	printf("N31P1 p0=%s:%d p1=%s:%d p2=%s:%d p3=%s:%d\n",
+	       gN31InitPaths[0], gN31InitProbe[0], gN31InitPaths[1], gN31InitProbe[1],
+	       gN31InitPaths[2], gN31InitProbe[2], gN31InitPaths[3], gN31InitProbe[3]);
+	printf("N31P1 p4=%s:%d p5=%s:%d p6=%s:%d p7=%s:%d\n",
+	       gN31InitPaths[4], gN31InitProbe[4], gN31InitPaths[5], gN31InitProbe[5],
+	       gN31InitPaths[6], gN31InitProbe[6], gN31InitPaths[7], gN31InitProbe[7]);
+}
+#endif /* BOARD_CONFIG_S5L8740_N31 */
+
 static int
 exec_activate_image(struct image_params *imgp)
 {
@@ -1321,10 +1374,20 @@ exec_activate_image(struct image_params *imgp)
 again:
 	error = namei(&nd);
 	if (error) {
-		extern char gN31ProfLastExec[24];
-		printf("N31EXEC: namei ERR=%d path=%s last=%s\n", error,
-		       imgp->ip_strings ? imgp->ip_strings : "?", gN31ProfLastExec);
-		delay(3000000);	/* N31: hold this line on the LCD; it scrolls off in <1 frame */
+#if defined(BOARD_CONFIG_S5L8740_N31)
+		{
+			const char *pp = imgp->ip_strings;
+			unsigned k = 0;
+			gN31NameiErr = error;
+			if (pp) {
+				for (; k < 63u && pp[k]; k++)
+					gN31NameiPath[k] = pp[k];
+			}
+			gN31NameiPath[k] = '\0';
+		}
+#endif
+		printf("N31EXEC: namei ERR=%d path=%s\n", error,
+		       imgp->ip_strings ? imgp->ip_strings : "?");
 		goto bad_notrans;
 	}
 	imgp->ip_ndp = &nd;	/* successful namei(); call nameidone() later */
@@ -3845,9 +3908,20 @@ load_init_program(proc_t p)
     printf("Leo boot: init execve returned errno=%d (kernel result only)\n", error);
 #endif
 	if (error) {
-		delay(3000000);	/* N31: hold the N31EXEC printf on the LCD before panic scroll */
+#if defined(BOARD_CONFIG_S5L8740_N31)
+		/* Fold the whole diagnosis into the panic string: the splash
+		 * screen is static for ~15s, the scrolling log is not. */
+		printf("N31P1: init exec failed errno=%d, probing root fs\n", error);
+		if (rootvp)
+			n31_init_forensics();
+		panic("N31P1 ni=%d p=%d,%d,%d,%d fs=%s e=%d sz=%u",
+		      gN31NameiErr, gN31InitProbe[0], gN31InitProbe[1],
+		      gN31InitProbe[2], gN31InitProbe[3], gN31RootFs, error,
+		      (unsigned)gN31InitSize);
+#else
 		panic("Process 1 exec of %s failed, errno %d",
 		      init_program_name, error);
+#endif
 	}
 }
 
