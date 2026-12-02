@@ -1,0 +1,5 @@
+#!/bin/bash
+# Host `as` shim: XNU's Linux branch resolves AS via xcrun but MakeInc.rule
+# never actually invokes $(AS) (.S files go through $(CC) -integrated-as).
+# If something does call it, forward to clang's integrated assembler.
+exec /usr/bin/clang -cc1as -triple armv7-apple-ios4.0 "$@"

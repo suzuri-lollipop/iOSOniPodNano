@@ -1,0 +1,72 @@
+#!/bin/bash
+# xcrun shim for the Linux XNU port.
+# MakeInc.cmd's UNAME_S==Linux branch calls /usr/bin/xcrun (symlink here) with:
+#   xcrun -sdk <sdk> -find <tool>      -> must print one absolute tool path
+#   xcrun --show-sdk-path              -> "/"  (SDKROOT=/ trick)
+#   xcrun <tool> args...               -> exec the tool
+set -u
+TOOLS=/opt/apple-tools/bin
+
+sdk=""
+mode=""
+tool=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -sdk) sdk="$2"; shift 2 ;;
+        -find|-f) mode=find; tool="$2"; shift 2 ;;
+        --show-sdk-path) mode=sdkpath; shift ;;
+        --show-sdk-version) echo "14.0"; exit 0 ;;
+        --sdk) shift 2 ;;
+        -*) shift ;;
+        *)
+            if [ "$mode" = find ]; then tool="$1"; shift; break; fi
+            mode=exec; tool="$1"; shift; break ;;
+    esac
+done
+
+resolve() {
+    case "$1" in
+        clang|gcc|cc)            echo /usr/bin/clang ;;
+        clang++|g++|c++|cxx)     echo /usr/bin/clang++ ;;
+        ld|ld-classic|ld64)      echo /work/n31/tools/ld_wrapper.sh ;;
+        as|gas)                  echo "$TOOLS/as" ;;
+        ar)                      echo /usr/bin/ar ;;
+        strip|nm|nmedit|lipo|size|libtool|otool|otool-classic|pagestuff|segedit|seg_hack|codesign_allocate)
+                                 echo /opt/cctools/bin/"$1" ;;
+        mig|migpp)               echo "$TOOLS/mig" ;;
+        unifdef)                 echo /usr/bin/unifdef ;;
+        flex)                    echo /usr/bin/flex ;;
+        bison)                   echo /usr/bin/bison ;;
+        setsegname)              echo "$TOOLS/setsegname" ;;
+        kextsymboltool)          echo "$TOOLS/kextsymboltool" ;;
+        plistbuddy)              echo "$TOOLS/plistbuddy" ;;
+        clangd|dsymutil|ctfconvert|ctfmerge|ctfdump|sdkmapobj|sdkmaptool|bitcode_strip|app-cache-tool)
+                                 echo /bin/true ;;
+        *)                       echo "" ;;
+    esac
+}
+
+case "$mode" in
+    sdkpath) echo "/" ;;
+    find)
+        p=$(resolve "$tool")
+        if [ -z "$p" ]; then
+            # last resort: anything already installed under /opt/apple-tools/bin
+            [ -x "$TOOLS/$tool" ] && p="$TOOLS/$tool"
+        fi
+        if [ -z "$p" ]; then
+            echo "xcrun-shim: cannot find tool '$tool'" >&2
+            exit 1
+        fi
+        echo "$p"
+        ;;
+    exec)
+        p=$(resolve "$tool")
+        [ -n "$p" ] && exec "$p" "$@"
+        exec "$tool" "$@"
+        ;;
+    *)
+        # bare `xcrun` / version queries
+        echo "xcrun-shim (XNU Linux port)"
+        ;;
+esac

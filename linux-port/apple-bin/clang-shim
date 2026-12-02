@@ -1,0 +1,4 @@
+#!/bin/bash
+# CC shim: XNU only passes `-arch armv7`, which the modern clang driver on
+# Linux ignores (it is a Darwin-only option). Pin the real target explicitly.
+exec /usr/bin/clang -target armv7-apple-ios4.0 -Qunused-arguments "$@"
