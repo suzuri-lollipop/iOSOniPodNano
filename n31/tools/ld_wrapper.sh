@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
             ARGS+=("-ios_version_min" "${1#*=}")
             shift
             ;;
-        -nostdlib|-fapple-kext|-no-pie|-pie)
+        -nostdlib|-fapple-kext|-no-pie|-pie|-fuse-ld=*)
             [ "$MODE" = direct ] && shift || { ARGS+=("$1"); shift; }
             ;;
         *)

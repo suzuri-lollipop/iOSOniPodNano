@@ -19,9 +19,9 @@ Linux host, inside Docker (host has no sudo).
 |---------------|------------------------------------------------------|
 | clang/clang++ | apt clang, wrapped to rewrite `-arch armvN` -> `-target armvN-apple-ios4.0` (+`-mthumb` for v7) |
 | ld            | n31/tools/ld_wrapper.sh -> cctools ld64               |
-| as            | clang -c wrapper (integrated asm)                     |
+| as            | apple-bin/as: `clang -cc1as -filetype obj` wrapper    |
 | strip,nm,lipo,nmedit,libtool | cctools-port builds                |
-| mig           | opensource-apple/mig or darling-mig (built on Linux)  |
+| mig           | markmentovai/bootstrap_cmds (cross_platform branch)   |
 | unifdef       | FreeBSD unifdef.c (single file, trivial)              |
 | setsegname    | xnu/SETUP/setsegname/setsegname.c built on Linux      |
 | kextsymboltool| xnu/SETUP/kextsymboltool/kextsymboltool.c on Linux    |
@@ -50,10 +50,45 @@ operator new/delete). Override `CLANG_RT` env var in n31/Makefile.
 - Container: `linux-port/Dockerfile`, run as host uid; `linux-port/build.sh`
   drives everything inside.
 
+## Usage
+
+```sh
+bash linux-port/build.sh              # build image on first run, then kernel
+REBUILD_IMAGE=1 bash linux-port/build.sh   # force image rebuild (Dockerfile/apple-bin changed)
+```
+
+Exit code 2 means the cc_kext harvest extended the archive — just rerun.
+Result: `build/xnu-obj/DEVELOPMENT_ARM_S5L8740_N31/mach_kernel` (armv7 Mach-O).
+
+## Gotchas learned the hard way
+
+- BuildKit breaks on the host (`read-only file system`): build with
+  `DOCKER_BUILDKIT=0` and `--network=host` (build.sh does this).
+- `/usr/bin/xcrun` shim must print exactly one absolute path and exit 0.
+- `as`: clang driver runs `as -Q -arch armv7 -o out in.s` when a TU is
+  compiled with `-no-integrated-as`. Our shim is
+  `clang -cc1as -triple armv7-apple-ios4.0 -filetype obj ...` — this clang
+  build rejects `-filetype=obj` (needs the space form) and without filetype
+  it silently emits assembly TEXT, poisoning .o files.
+- XNU mixes CFLAGS into C++ compiles (P_RULE_1A passes CFLAGS to KC++), so
+  `-std=gnuNN` must NOT go into OTHER_CFLAGS.
+- clang >= 16 emits `_memcpy.NN`-suffixed references for out-of-line inline
+  memcpy fallbacks; cc_kext trampoline stubs (mk_cc_kext.sh) alias them to
+  the kernel's real memcpy/memset. `-fno-unique-internal-linkage-names`
+  alone did not remove them.
+- `__cxa_pure_virtual` is provided by libkern/OSRuntime.cpp — cc_kext must
+  not stub it (ld64 duplicate symbol).
+- `-no-integrated-as` + tcsh `doconf` + root-owned objects (purge caches via
+  `docker run ... find -delete`), and top-level `make` returns 0 even when a
+  sub-make fails (build-inside.sh gates on mach_kernel existence).
+
 ## Status log
 
 - [x] analysis complete (this file)
-- [ ] docker image builds
-- [ ] cctools ld64 + tools
-- [ ] mig builds
-- [ ] first mach_kernel link attempt
+- [x] docker image builds (ubuntu 26.04 + clang 21 + cctools-port ld64 + bootstrap_cmds mig)
+- [x] cctools ld64 + tools (arm-apple-darwin11-ld via /opt/ld64)
+- [x] mig builds (markmentovai/bootstrap_cmds @ cross_platform)
+- [x] first mach_kernel link attempt -> SUCCESS
+      mach_kernel 5.9MB / mach_kernel.sys 7.9MB, Mach-O armv7 NOUNDEFS
+      (DEVELOPMENT ARM S5L8740_N31, ~25k symbols)
+

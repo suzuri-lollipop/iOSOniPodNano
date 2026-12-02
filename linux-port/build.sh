@@ -4,9 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 IMAGE=xnu-n31-linux:latest
+export DOCKER_BUILDKIT=0   # buildx state dir is read-only here; legacy builder works
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1 || [ "${REBUILD_IMAGE:-0}" = 1 ]; then
-    docker build -t "$IMAGE" -f linux-port/Dockerfile linux-port
+    docker build --network=host -t "$IMAGE" -f linux-port/Dockerfile linux-port
 fi
 
 # --ipc=host + big shm; repo mounted read-write (build/ is gitignored)

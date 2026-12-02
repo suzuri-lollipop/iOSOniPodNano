@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Build cctools (strip/lipo/nm/...) + ld64 @ project PIN + mig into /opt/apple-tools
+COPY dispatch-shim/ /opt/dispatch-shim/
 COPY build-tools.sh /opt/build-tools.sh
 RUN bash /opt/build-tools.sh
 
@@ -23,6 +24,13 @@ RUN bash /opt/build-tools.sh
 COPY apple-bin/ /opt/apple-tools/bin/
 RUN chmod +x /opt/apple-tools/bin/* \
     && ln -sf /opt/apple-tools/bin/xcrun /usr/bin/xcrun
+
+# SETUP/config/doconf is a tcsh script (added late so the toolchain layer stays cached).
+# /usr/bin/as is shadowed too: the clang driver looks up the external assembler
+# on PATH when a file is built with -no-integrated-as (libkern/arm/OSAtomic.s).
+RUN apt-get update && apt-get install -y --no-install-recommends tcsh \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /opt/apple-tools/bin/as /usr/bin/as
 
 WORKDIR /work
 CMD ["bash", "/work/linux-port/build-inside.sh"]

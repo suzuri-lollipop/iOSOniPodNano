@@ -1,5 +1,17 @@
 #!/bin/bash
-# Host `as` shim: XNU's Linux branch resolves AS via xcrun but MakeInc.rule
-# never actually invokes $(AS) (.S files go through $(CC) -integrated-as).
-# If something does call it, forward to clang's integrated assembler.
-exec /usr/bin/clang -cc1as -triple armv7-apple-ios4.0 "$@"
+# External assembler shim. Some XNU objects (libkern/arm/OSAtomic.s, ...) are
+# built with -no-integrated-as, so the clang driver execs `as` from PATH and
+# forwards driver args like `-Q...`, `-arch armv7`, `--64` that clang's
+# integrated assembler (-cc1as) does not understand. Strip them and pin the
+# ARM target explicitly.
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -Q*)                                        ;;  # driver passthrough
+        -arch) shift                                ;;  # drop -arch <value>
+        --64|--32|-static|-dynamic|-executable)     ;;  # GNU-as/driver noise
+        *) args+=("$1")                             ;;
+    esac
+    shift
+done
+exec /usr/bin/clang -cc1as -triple armv7-apple-ios4.0 -filetype obj "${args[@]}"
