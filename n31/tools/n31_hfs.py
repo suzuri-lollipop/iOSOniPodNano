@@ -148,7 +148,11 @@ class HFSPlusWriter:
         ]
         self._cursor = 8  # bitmap starts at block 1; data from block 8
         self._alloc_bitmap_blocks = 0
-        self._extents_blocks = 1
+        # Two nodes: the header node plus one empty leaf.  A header-only tree
+        # (treeDepth 0, rootNode 0, firstLeaf 0) is not a B-tree xnu can open,
+        # and that is what failed the root mount: rootvp stayed NULL, so every
+        # absolute path - /sbin/launchd included - looked up as ENOENT.
+        self._extents_blocks = 2
         self._catalog_blocks = 0
 
     # -- allocation ------------------------------------------------------
@@ -418,9 +422,10 @@ class HFSPlusWriter:
         cat_records = [(b"", bytes(chdr[14:120])), (b"", b"\x00" * 128),
                        (b"", b"\xff" * 128)]
 
-        # extents B-tree: single empty header node
+        # extents B-tree: header node + one empty leaf (treeDepth 1, root = 1,
+        # firstLeaf = lastLeaf = 1, totalNodes 2)
         eh = bytearray(256)
-        struct.pack_into(">HIIIIHHII", eh, 14, 0, 0, 0, 0, 0, NODE, 10, 1, 0)
+        struct.pack_into(">HIIIIHHII", eh, 14, 1, 1, 0, 1, 1, NODE, 10, 2, 0)
         struct.pack_into(">I", eh, 52, 2)    # bigKeys
         ext_records = [(b"", bytes(eh[14:120])), (b"", b"\x00" * 128),
                        (b"", b"\x80" * 128)]
@@ -448,6 +453,8 @@ class HFSPlusWriter:
                 f.write(nd)
             f.seek(ext_start * self.block)
             f.write(_pack_node(_Node(kind=1, depth=0, records=ext_records)))
+            # node 1: the empty leaf the header points at
+            f.write(_pack_node(_Node(kind=0xFF, depth=1)))
             bm = bytearray(bitmap_blocks * self.block)
             for s, c in self.nodes_used:
                 for b in range(s, s + c):
